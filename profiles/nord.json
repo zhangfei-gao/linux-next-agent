@@ -1,0 +1,38 @@
+{
+  "platform": "nord",
+  "aliases": [
+    "nord"
+  ],
+  "base": {
+    "repo": "linux-next",
+    "url": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git",
+    "tag_pattern": "next-*",
+    "select": "latest"
+  },
+  "reference": {
+    "repo": "kernel-topics",
+    "url": "https://github.com/qualcomm-linux/kernel-topics.git",
+    "branches": [
+      "early/hwe/nord-next"
+    ],
+    "optional": false
+  },
+  "mailing_lists": [
+    {
+      "name": "linux-arm-msm",
+      "address": "linux-arm-msm@vger.kernel.org",
+      "archive": "https://lore.kernel.org/linux-arm-msm/",
+      "default": true
+    }
+  ],
+  "build": {
+    "arch": "arm64",
+    "cross_compile": "aarch64-linux-gnu-",
+    "config": "defconfig",
+    "targets": [
+      "Image.gz",
+      "dtbs",
+      "modules"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "env": {
+    "LINUX_NEXT_AGENT_ROOT": "${workspaceFolder}",
+    "PYTHONPATH": "${workspaceFolder}"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(${CLAUDE_PLUGIN_ROOT}/scripts/linux_next_agent.py update*)"
+    ]
+  }
+}
