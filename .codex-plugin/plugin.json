@@ -1,0 +1,33 @@
+{
+  "name": "linux-next-agent",
+  "version": "0.1.0",
+  "description": "Automate audited linux-next platform patch stack maintenance.",
+  "author": {
+    "name": "Linux Next Agent Maintainers"
+  },
+  "license": "MIT",
+  "keywords": [
+    "linux-next",
+    "kernel",
+    "patch-stack",
+    "b4"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Linux Next Agent",
+    "shortDescription": "Maintains audited linux-next platform patch stacks.",
+    "longDescription": "Linux Next Agent discovers, updates, rebuilds, and reports platform patch stacks against linux-next while preserving audit evidence and avoiding remote writes by default.",
+    "developerName": "Linux Next Agent Maintainers",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Update all configured linux-next platform stacks",
+      "Update the nord platform stack",
+      "Review the latest linux-next-agent summary"
+    ],
+    "brandColor": "#2563EB"
+  }
+}

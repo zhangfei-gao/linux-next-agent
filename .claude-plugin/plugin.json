@@ -1,0 +1,16 @@
+{
+  "name": "linux-next-agent",
+  "description": "Audited linux-next platform patch stack maintenance.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Linux Next Agent Maintainers"
+  },
+  "license": "MIT",
+  "keywords": [
+    "linux-next",
+    "linux-kernel",
+    "patch-stack",
+    "b4",
+    "lore"
+  ]
+}
