@@ -10,6 +10,10 @@
     "tag_pattern": "next-*",
     "select": "latest"
   },
+  "mainline": {
+    "url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+    "branch": "master"
+  },
   "reference": {
     "optional": true
   },

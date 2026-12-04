@@ -113,7 +113,7 @@ class LinuxNextAgentTests(unittest.TestCase):
             "run_all_test", "2026-12-03T00:00:00+00:00", "CONFLICT", records
         )
         self.assertIn(
-            "- talos: CONFLICT, commits=0, new_mail=1 series / 2 patches, pending=2, stale=0",
+            "- talos: CONFLICT, mainline=0, in_next=0, carried=0, new_mail=1 series / 2 patches, pending=2, stale=0",
             summary,
         )
         self.assertNotIn("|---|", summary)
@@ -269,7 +269,110 @@ class LinuxNextAgentTests(unittest.TestCase):
             "next-20261203",
         )
 
+    def test_release_cycle_starts_at_latest_rc1(self):
+        cycle = lna.select_release_cycle(
+            ["v7.2", "v7.3", "v7.4-rc1", "v7.4-rc2", "v7.5-rc1"]
+        )
+        self.assertEqual(cycle["rc1_tag"], "v7.5-rc1")
+        self.assertEqual(cycle["release"], "7.5")
+        self.assertEqual(cycle["previous_final"], "v7.3")
+        self.assertEqual(cycle["likely_next"], "7.6")
+
+    def test_upstream_status_prioritizes_mainline(self):
+        self.assertEqual(lna.upstream_patch_status(True, False, True), "mainline")
+        self.assertEqual(lna.upstream_patch_status(True, True, True), "historical")
+        self.assertEqual(lna.upstream_patch_status(False, False, True), "in_next")
+        self.assertEqual(lna.upstream_patch_status(False, False, False), "carried")
+
+    def test_new_rc1_resets_old_mainline_and_rechecks_pending_patches(self):
+        old_state = {
+            "cycle": {"rc1_tag": "v7.4-rc1"},
+            "patches": [
+                {"id": "merged", "source_sha": "a" * 40, "status": "mainline"},
+                {
+                    "id": "pending",
+                    "source_sha": "b" * 40,
+                    "status": "in_next",
+                    "subject": "pending patch",
+                    "trailers": {},
+                },
+            ],
+        }
+        cycle = {
+            "rc1_tag": "v7.5-rc1",
+            "release": "7.5",
+            "previous_final": "v7.4",
+            "likely_next": "7.6",
+            "mainline_ref": "refs/remotes/mainline/master",
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            lna, "load_json", return_value=old_state
+        ), mock.patch.object(
+            lna, "single_commit_upstreamed", side_effect=[True, False, True]
+        ):
+            result = lna.classify_upstream_patches(
+                lna.build_paths(Path(tmp)),
+                Path(tmp),
+                "nord",
+                cycle,
+                {"tag": "next-test", "sha": "c" * 40},
+                [],
+            )
+        self.assertEqual(result["counts"]["mainline"], 1)
+        self.assertEqual(len(result["patches"]), 1)
+        self.assertEqual(result["patches"][0]["id"], "pending")
+
+    def test_upstream_state_backfills_missing_author_from_source_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+            self.git(repo, "config", "user.name", "Patch Author")
+            self.git(repo, "config", "user.email", "author@example.com")
+            (repo / "README").write_text("patch\n", encoding="utf-8")
+            self.git(repo, "add", "README")
+            self.git(repo, "commit", "-m", "arm64: qcom: add device")
+            sha = self.git(repo, "rev-parse", "HEAD")
+            old_state = {
+                "cycle": {"rc1_tag": "v7.4-rc1"},
+                "patches": [{
+                    "id": "pending",
+                    "source_sha": sha,
+                    "status": "in_next",
+                    "subject": "arm64: qcom: add device",
+                    "trailers": {},
+                }],
+            }
+            cycle = {
+                "rc1_tag": "v7.4-rc1",
+                "release": "7.4",
+                "previous_final": "v7.3",
+                "likely_next": "7.5",
+                "mainline_ref": "refs/remotes/mainline/master",
+            }
+            with mock.patch.object(
+                lna, "load_json", return_value=old_state
+            ), mock.patch.object(
+                lna, "single_commit_upstreamed", return_value=False
+            ):
+                result = lna.classify_upstream_patches(
+                    lna.build_paths(Path(tmp)),
+                    repo,
+                    "nord",
+                    cycle,
+                    {"tag": "next-test", "sha": "c" * 40},
+                    [],
+                )
+        self.assertEqual(result["patches"][0]["author_name"], "Patch Author")
+        self.assertEqual(result["patches"][0]["author_email"], "author@example.com")
+
     def test_message_id_tracking_and_subject_normalization(self):
+        self.assertEqual(
+            lna.message_id_from_text(
+                "https://patch.msgid.link/20260922-maili_camcc-v4-2-series@example.com"
+            ),
+            "20260922-maili_camcc-v4-2-series@example.com",
+        )
         self.assertEqual(
             lna.message_id_tracking(
                 "20261130-nord_stats-v3-2-2ed355718ad7@oss.qualcomm.com"
@@ -293,6 +396,246 @@ class LinuxNextAgentTests(unittest.TestCase):
             lna.display_patch_subject("FROMLIST: arm64: qcom: Add Nord"),
             "arm64: qcom: Add Nord",
         )
+
+    def test_relevance_terms_use_word_boundaries(self):
+        self.assertTrue(lna.relevance_term_matches("nord", "Add Nord support"))
+        self.assertTrue(lna.relevance_term_matches("qcom,nord", "qcom,nord-gcc"))
+        self.assertFalse(lna.relevance_term_matches("nord", "unordered packet"))
+
+    def test_mainline_release_discovers_platform_commits_without_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            self.git(source, "init", "-b", "main")
+            self.git(source, "config", "user.name", "Test User")
+            self.git(source, "config", "user.email", "test@example.com")
+            (source / "README").write_text("base\n", encoding="utf-8")
+            self.git(source, "add", "README")
+            self.git(source, "commit", "-m", "base")
+            self.git(source, "tag", "v7.3")
+            (source / "README").write_text("unordered fix\n", encoding="utf-8")
+            self.git(source, "commit", "-am", "net: fix unordered delivery")
+            (source / "nord").write_text("platform\n", encoding="utf-8")
+            self.git(source, "add", "nord")
+            self.git(source, "commit", "-m", "arm64: qcom: Add Nord support")
+            self.git(source, "tag", "next-test")
+            cycle = {
+                "rc1_tag": "v7.4-rc1",
+                "release": "7.4",
+                "previous_final": "v7.3",
+                "likely_next": "7.5",
+                "mainline_ref": "HEAD",
+            }
+            result = lna.classify_upstream_patches(
+                lna.build_paths(root),
+                source,
+                "nord",
+                cycle,
+                {"tag": "next-test", "sha": "c" * 40},
+                [],
+                profile={"platform": "nord", "aliases": ["nord"]},
+            )
+        self.assertEqual(result["counts"]["mainline"], 1)
+        self.assertEqual(result["patches"][0]["subject"], "arm64: qcom: Add Nord support")
+
+    def test_linux_next_discovers_platform_commits_without_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+            self.git(repo, "config", "user.name", "Test User")
+            self.git(repo, "config", "user.email", "test@example.com")
+            (repo / "README").write_text("base\n", encoding="utf-8")
+            self.git(repo, "add", "README")
+            self.git(repo, "commit", "-m", "base")
+            self.git(repo, "tag", "v7.3")
+            self.git(repo, "branch", "mainline")
+            (repo / "nord").write_text("next\n", encoding="utf-8")
+            self.git(repo, "add", "nord")
+            self.git(
+                repo,
+                "commit",
+                "-m",
+                "arm64: qcom: Add Nord support\n\n"
+                "Link: https://patch.msgid.link/nord-v2-1-series@example.com",
+            )
+            self.git(repo, "tag", "next-test")
+            cycle = {
+                "rc1_tag": "v7.4-rc1",
+                "release": "7.4",
+                "previous_final": "v7.3",
+                "likely_next": "7.5",
+                "mainline_ref": "refs/heads/mainline",
+            }
+            result = lna.classify_upstream_patches(
+                lna.build_paths(root),
+                repo,
+                "nord",
+                cycle,
+                {"tag": "next-test", "sha": self.git(repo, "rev-parse", "next-test")},
+                [],
+                profile={"platform": "nord", "aliases": ["nord"]},
+            )
+        self.assertEqual(result["counts"]["in_next"], 1)
+        self.assertEqual(result["patches"][0]["version"], 2)
+
+    def test_new_mail_series_already_in_linux_next_is_not_reapplied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+            self.git(repo, "config", "user.name", "Test User")
+            self.git(repo, "config", "user.email", "test@example.com")
+            message_id = "nord-v2-1-series@example.com"
+            (repo / "nord").write_text("next\n", encoding="utf-8")
+            self.git(repo, "add", "nord")
+            self.git(
+                repo,
+                "commit",
+                "-m",
+                "arm64: qcom: Add Nord support\n\n"
+                f"Link: https://patch.msgid.link/{message_id}",
+            )
+            plans = [{
+                "status": "new",
+                "message_ids": [message_id],
+                "subject": "[PATCH v2] arm64: qcom: Add Nord support",
+            }]
+            result = lna.classify_new_series_against_base(repo, "HEAD", plans)
+        self.assertEqual(result[0]["status"], "upstreamed")
+        self.assertEqual(len(result[0]["upstream_shas"]), 1)
+
+    def test_cached_mail_subject_overrides_unversioned_message_id(self):
+        message_id = "20261130100228.3121617-1-author@example.com"
+        subject = "ASoC: qcom: audioreach: support multichannel PCM formats"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "mail" / "threads" / "thread"
+            cache.mkdir(parents=True)
+            (cache / "series").write_text(
+                "From sender@example.com Thu Jan  1 00:00:00 1970\n"
+                f"Message-ID: <{message_id}>\n"
+                f"Subject: [PATCH v6] {subject}\n"
+                "From: Sender <sender@example.com>\n"
+                "\n"
+                "patch body\n",
+                encoding="utf-8",
+            )
+            version_index = lna.cached_patch_version_index(Path(tmp) / "mail")
+        tracking = lna.message_id_tracking(message_id)
+        self.assertEqual(tracking["version"], 1)
+        self.assertEqual(version_index["indices"][message_id], 1)
+        self.assertEqual(
+            lna.resolved_patch_version(
+                [message_id], f"FROMLIST: {subject}", tracking, version_index
+            ),
+            6,
+        )
+        self.assertEqual(
+            lna.reference_patch_version([message_id], tracking, {
+                "message_ids": {},
+                "subjects": {lna.normalize_patch_subject(subject): 6},
+            }),
+            1,
+        )
+
+    def test_cached_mail_reply_trailers_are_attached_to_exact_patch(self):
+        patch_id = "patch-v1-1-series@example.com"
+        reply_id = "review@example.com"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "mail" / "threads" / "thread"
+            cache.mkdir(parents=True)
+            (cache / "series").write_text(
+                "From sender@example.com Thu Jan  1 00:00:00 1970\n"
+                f"Message-ID: <{patch_id}>\n"
+                "Subject: [PATCH 1/2] arm64: qcom: first\n"
+                "From: Sender <sender@example.com>\n"
+                "\n"
+                "Signed-off-by: Sender <sender@example.com>\n"
+                "\n"
+                "From reviewer@example.com Thu Jan  1 00:00:00 1970\n"
+                f"Message-ID: <{reply_id}>\n"
+                f"In-Reply-To: <{patch_id}>\n"
+                "Subject: Re: [PATCH 1/2] arm64: qcom: first\n"
+                "From: Reviewer <reviewer@example.com>\n"
+                "\n"
+                "Reviewed-by: Reviewer <reviewer@example.com>\n"
+                "Tested-by: Tester <tester@example.com>\n"
+                "\n"
+                "From cover-review@example.com Thu Jan  1 00:00:00 1970\n"
+                "Message-ID: <cover-review@example.com>\n"
+                "In-Reply-To: <cover@example.com>\n"
+                "Subject: Re: [PATCH 0/2] arm64: qcom: series\n"
+                "From: Cover Reviewer <cover@example.com>\n"
+                "\n"
+                "Reviewed-by: Cover Reviewer <cover@example.com>\n",
+                encoding="utf-8",
+            )
+            index = lna.cached_patch_trailer_index(Path(tmp) / "mail")
+        trailers = lna.resolved_review_trailers(
+            [patch_id],
+            "arm64: qcom: first",
+            {"Reviewed-by": [], "Tested-by": [], "Acked-by": []},
+            index,
+        )
+        self.assertEqual(
+            trailers["Reviewed-by"], ["Reviewer <reviewer@example.com>"]
+        )
+        self.assertEqual(trailers["Tested-by"], ["Tester <tester@example.com>"])
+        self.assertNotIn(
+            "Cover Reviewer <cover@example.com>", trailers["Reviewed-by"]
+        )
+
+    def test_platform_dashboard_shows_patch_author(self):
+        run = {
+            "platform": "nord",
+            "created_at": "2026-12-04T00:00:00+00:00",
+            "analysis": {
+                "upstream": {
+                    "cycle": {"release": "7.4", "likely_next": "7.5"},
+                    "counts": {"carried": 1},
+                    "reviewed": {},
+                    "patches": [
+                        {
+                            "subject": "arm64: qcom: Add device",
+                            "author_name": "Example Author",
+                            "author_email": "author@example.com",
+                            "status": "carried",
+                            "trailers": {
+                                "Reviewed-by": [
+                                    "Example Reviewer <reviewer@example.com>"
+                                ],
+                                "Tested-by": [],
+                                "Acked-by": ["Example Acker <acker@example.com>"],
+                            },
+                            "source_sha": "a" * 40,
+                        }
+                    ],
+                },
+                "replay": [{
+                    "conflict": {
+                        "source": "mail",
+                        "needs_resend": True,
+                        "subject": "[PATCH v3 1/4] arm64: qcom: Add USB",
+                        "message_id": "usb-v3-1@example.com",
+                        "files": ["arch/arm64/qcom/device.dts"],
+                    }
+                }],
+            },
+        }
+        dashboard = lna.platform_dashboard_html(run)
+        self.assertIn("<th>Author</th>", dashboard)
+        self.assertIn("Example Author", dashboard)
+        self.assertIn("author@example.com", dashboard)
+        self.assertIn("<summary>Reviewed 1, Acked 1</summary>", dashboard)
+        self.assertIn("Example Reviewer &lt;reviewer@example.com&gt;", dashboard)
+        self.assertIn("Example Acker &lt;acker@example.com&gt;", dashboard)
+        self.assertIn("Conflicts<strong>1</strong>", dashboard)
+        self.assertIn("Reference failures<strong>0</strong>", dashboard)
+        self.assertIn("usb-v3-1@example.com", dashboard)
+        self.assertIn("<th>Status</th>", dashboard)
+        self.assertIn(">Conflict</td>", dashboard)
 
     def test_conflict_files_are_extracted_from_git_output(self):
         error = (
@@ -351,6 +694,69 @@ class LinuxNextAgentTests(unittest.TestCase):
         self.assertEqual(result[0]["status"], "upgrade")
         self.assertEqual(result[0]["old_version"], 1)
         self.assertEqual(result[0]["new_version"], 2)
+
+    def test_partial_reference_replays_matching_public_mail_patches(self):
+        commits = [
+            {
+                "sha": "b" * 40,
+                "classification": "FROMLIST",
+                "normalized_subject": "qcom: patch 2",
+                "tracking": {"index": 3, "message_id": "old-v1-3-x@example.com"},
+            },
+            {
+                "sha": "c" * 40,
+                "classification": "FROMLIST",
+                "normalized_subject": "qcom: patch 3",
+                "tracking": {"index": 4, "message_id": "old-v1-4-x@example.com"},
+            },
+        ]
+        series = [{
+            "id": "partial",
+            "branch": "early/hwe/nord-next",
+            "version": 1,
+            "message_ids": [item["tracking"]["message_id"] for item in commits],
+            "commits": commits,
+            "normalized_subjects": ["qcom: second", "qcom: third"],
+            "complete": False,
+        }]
+        stacks = [{
+            "branch": "early/hwe/nord-next",
+            "statuses": {item["sha"]: "apply" for item in commits},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            mbox = Path(tmp) / "full.mbx"
+            mbox.write_text(
+                "".join(
+                    "From sender@example.com Thu Jan  1 00:00:00 1970\n"
+                    f"Message-ID: <mail-{index}@example.com>\n"
+                    f"Subject: [PATCH {index}/3] qcom: patch {index}\n"
+                    "From: Sender <sender@example.com>\n\nbody\n\n"
+                    for index in range(1, 4)
+                ),
+                encoding="utf-8",
+            )
+            prepared = {
+                "path": str(mbox),
+                "version": 1,
+                "patches": [
+                    {
+                        "message_id": f"mail-{index}@example.com",
+                        "index": index,
+                        "normalized_subject": f"qcom: patch {index}",
+                    }
+                    for index in range(1, 4)
+                ],
+            }
+            with mock.patch.object(
+                lna, "prepare_latest_revision", return_value=prepared
+            ):
+                result = lna.plan_tracked_revision_upgrades(
+                    series, stacks, {"lists": []}, Path(tmp)
+                )
+            selected = lna.parse_apply_mbox(Path(result[0]["mbox"]))
+        self.assertEqual(result[0]["status"], "mail")
+        self.assertTrue(result[0]["reference_partial"])
+        self.assertEqual([patch["index"] for patch in selected["patches"]], [2, 3])
 
     def test_plan_new_mail_series_requires_platform_subject_and_target(self):
         lore = {"lists": [{"observed_patches": [{
@@ -432,8 +838,9 @@ class LinuxNextAgentTests(unittest.TestCase):
         self.assertIn("Candidate stack: 5 commits", summary)
         self.assertIn("- reference: 5 commits", summary)
         self.assertIn("- retained: 2", summary)
+        self.assertIn("- replayed from mailing list: 0", summary)
         self.assertIn("- replaced by newer mail revision: 2", summary)
-        self.assertIn("- already in linux-next: 1", summary)
+        self.assertIn("- already upstream: 1", summary)
         self.assertIn("- new mail series: 1 (1 patches)", summary)
         self.assertIn(
             "- arm64: dts: qcom: nord: Add SoCCP: v3 -> v4 (2 patches)",
@@ -743,10 +1150,12 @@ class LinuxNextAgentTests(unittest.TestCase):
             (source / "README").write_text("base\n", encoding="utf-8")
             self.git(source, "add", "README")
             self.git(source, "commit", "-m", "base")
+            self.git(source, "tag", "v7.3")
             self.git(source, "tag", "next-20261202")
             (source / "README").write_text("latest\n", encoding="utf-8")
             self.git(source, "commit", "-am", "latest")
             latest_sha = self.git(source, "rev-parse", "HEAD")
+            self.git(source, "tag", "v7.4-rc1")
             self.git(source, "tag", "next-20261203")
             self.git(source, "switch", "-c", "early/hwe/nord-next")
             (source / "nord").write_text("topic\n", encoding="utf-8")
@@ -767,6 +1176,7 @@ class LinuxNextAgentTests(unittest.TestCase):
                     "url": str(source),
                     "tag_pattern": "next-*",
                 },
+                "mainline": {"url": str(source), "branch": "main"},
                 "reference": {
                     "url": str(source),
                     "branches": ["early/hwe/nord-next"],
@@ -802,6 +1212,7 @@ class LinuxNextAgentTests(unittest.TestCase):
             self.assertTrue((paths.cache / "kernel.git" / "HEAD").exists())
             self.assertEqual(analysis["verdict"], "UPDATED")
             self.assertEqual(analysis["reference_stacks"][0]["commits"][0]["sha"], topic_sha)
+            self.assertEqual(analysis["upstream"]["counts"]["carried"], 1)
 
             second_analysis = lna.make_plan(profile, {}, [])
             second_run_path = paths.workspace / "run_test_2"
@@ -836,7 +1247,10 @@ class LinuxNextAgentTests(unittest.TestCase):
             (source / "README").write_text("base\n", encoding="utf-8")
             self.git(source, "add", "README")
             self.git(source, "commit", "-m", "base")
+            self.git(source, "tag", "v7.3")
+            self.git(source, "tag", "v7.4-rc1")
             self.git(source, "tag", "next-20261203")
+            self.git(source, "branch", "mainline")
             (source / "nord-new").write_text("mail\n", encoding="utf-8")
             self.git(source, "add", "nord-new")
             self.git(source, "commit", "-m", "arm64: qcom: nord: add mail patch")
@@ -859,6 +1273,7 @@ class LinuxNextAgentTests(unittest.TestCase):
                 "platform": "nord",
                 "aliases": ["nord"],
                 "base": {"url": str(source), "tag_pattern": "next-*"},
+                "mainline": {"url": str(source), "branch": "mainline"},
                 "reference": {"optional": True},
                 "mailing_lists": [{"name": "test", "archive": "https://example.invalid"}],
             }
@@ -935,6 +1350,7 @@ class LinuxNextAgentTests(unittest.TestCase):
             self.assertEqual(
                 second_analysis["reference_stacks"][0]["source"], "persistent"
             )
+            self.assertEqual(second_analysis["upstream"]["counts"]["carried"], 1)
 
 
 if __name__ == "__main__":
