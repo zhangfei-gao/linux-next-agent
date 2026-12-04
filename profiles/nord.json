@@ -9,6 +9,10 @@
     "tag_pattern": "next-*",
     "select": "latest"
   },
+  "mainline": {
+    "url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+    "branch": "master"
+  },
   "reference": {
     "repo": "kernel-topics",
     "url": "https://github.com/qualcomm-linux/kernel-topics.git",

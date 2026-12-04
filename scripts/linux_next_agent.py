@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import email
 import email.utils
 import gzip
 import hashlib
+import html
 import fnmatch
 import json
 import mailbox
@@ -27,16 +29,23 @@ from urllib.parse import quote_plus, unquote, urlsplit, urlunsplit
 
 
 SCHEMA_VERSION = 1
+AI_RESOLUTION_CACHE_VERSION = 2
+MAIL_APPLY_CACHE_VERSION = 2
 DEFAULT_STATE_DIR = "state"
 DEFAULT_WORKSPACE_DIR = "workspace"
 DEFAULT_CACHE_DIR = "cache"
+DEFAULT_MAINLINE_URL = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
 REFERENCE_PATCH_PREFIXES = ("FROMLIST", "PENDING", "WORKAROUND", "FIXUP")
 ATOM_NAMESPACE = {"atom": "http://www.w3.org/2005/Atom"}
 PATCH_SUBJECT_RE = re.compile(r"^\[[^]]*\bPATCH\b[^]]*\]", re.IGNORECASE)
 PATCH_COUNTER_RE = re.compile(r"(?:^|\s)(\d+)\s*/\s*(\d+)(?:\s|$)")
 PATCH_VERSION_RE = re.compile(r"(?:^|\s)v(\d+)(?:\s|$)", re.IGNORECASE)
 MESSAGE_ID_RE = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
-LORE_MESSAGE_RE = re.compile(r"https?://lore\.kernel\.org/[^/\s]+/([^/#?\s>]+)")
+LORE_MESSAGE_RE = re.compile(
+    r"https?://(?:lore\.kernel\.org/[^/\s]+|patch\.msgid\.link)/([^/#?\s>]+)"
+)
+KERNEL_TAG_RE = re.compile(r"^v(\d+)\.(\d+)(?:-rc(\d+))?$")
+REVIEW_TRAILERS = ("Reviewed-by", "Tested-by", "Acked-by")
 
 
 @dataclass(frozen=True)
@@ -123,6 +132,46 @@ def load_profile(paths: Paths, platform: str) -> dict[str, Any]:
             f"profile platform mismatch: expected {platform!r}, got {profile.get('platform')!r}"
         )
     return profile
+
+
+def detect_ai_tool() -> dict[str, Any] | None:
+    selected = next(
+        (
+            (provider, executable)
+            for provider in ("codex", "claude")
+            if (executable := shutil.which(provider))
+        ),
+        None,
+    )
+    if not selected:
+        return None
+    provider, executable = selected
+    if provider == "codex":
+        command = [
+            executable,
+            "exec",
+            "--ephemeral",
+            "--sandbox",
+            "workspace-write",
+            "--color",
+            "never",
+            "-C",
+            "{worktree}",
+            "{prompt}",
+        ]
+    else:
+        command = [
+            executable,
+            "-p",
+            "{prompt}",
+            "--permission-mode",
+            "acceptEdits",
+        ]
+    return {
+        "provider": provider,
+        "command": command,
+        "timeout_seconds": 900,
+    }
 
 
 def now_utc() -> str:
@@ -221,6 +270,21 @@ def message_id_from_text(value: str) -> str | None:
     return None
 
 
+def reference_commit_message_ids(body: str) -> list[str]:
+    prioritized: list[str] = []
+    for line in body.splitlines():
+        key, separator, value = line.partition(":")
+        if not separator or key.casefold() not in {"link", "message-id"}:
+            continue
+        message_id = message_id_from_text(value.strip())
+        if message_id:
+            prioritized.append(message_id)
+    prioritized.extend(
+        unquote(match.group(1)) for match in LORE_MESSAGE_RE.finditer(body)
+    )
+    return list(dict.fromkeys(prioritized))
+
+
 def patch_subject_metadata(subject: str) -> dict[str, int] | None:
     marker = PATCH_SUBJECT_RE.match(subject.strip())
     if not marker:
@@ -276,6 +340,232 @@ def message_id_tracking(message_id: str) -> dict[str, Any] | None:
         "version": 1,
         "index": 1,
     }
+
+
+def cached_patch_version_index(
+    mail_cache_root: Path | None,
+) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {
+        "message_ids": {},
+        "subjects": {},
+        "subject_message_ids": {},
+        "indices": {},
+        "totals": {},
+    }
+    if not mail_cache_root or not mail_cache_root.exists():
+        return index
+    for path in mail_cache_root.rglob("*"):
+        if not path.is_file() or path.name.startswith(".") or path.suffix == ".json":
+            continue
+        box: mailbox.mbox | None = None
+        try:
+            box = mailbox.mbox(path, create=False)
+            for message in box:
+                subject = str(message.get("Subject", ""))
+                metadata = patch_subject_metadata(subject)
+                if not metadata:
+                    continue
+                version = metadata["version"]
+                message_id = str(message.get("Message-ID", "")).strip().strip("<>")
+                if message_id:
+                    index["message_ids"][message_id] = max(
+                        version, index["message_ids"].get(message_id, 0)
+                    )
+                    index["indices"][message_id] = metadata["index"]
+                    index["totals"][message_id] = metadata["total"]
+                normalized = normalize_patch_subject(subject)
+                if normalized:
+                    previous_version = index["subjects"].get(normalized, 0)
+                    index["subjects"][normalized] = max(
+                        version, previous_version
+                    )
+                    if message_id and version > previous_version:
+                        index["subject_message_ids"][normalized] = message_id
+        except (OSError, mailbox.Error):
+            continue
+        finally:
+            if box is not None:
+                box.close()
+    return index
+
+
+def message_text(message: Any) -> str:
+    parts = message.walk() if message.is_multipart() else [message]
+    text_parts: list[str] = []
+    for part in parts:
+        if part.get_content_type() != "text/plain":
+            continue
+        disposition = str(part.get("Content-Disposition", "")).casefold()
+        if disposition.startswith("attachment"):
+            continue
+        payload = part.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            charset = part.get_content_charset() or "utf-8"
+            text_parts.append(payload.decode(charset, errors="replace"))
+        elif isinstance(payload, str):
+            text_parts.append(payload)
+    return "\n".join(text_parts)
+
+
+def review_trailers(text: str) -> dict[str, list[str]]:
+    return {
+        name: list(
+            dict.fromkeys(
+                line.split(":", 1)[1].strip()
+                for line in text.splitlines()
+                if line.casefold().startswith(f"{name}:".casefold())
+                and line.split(":", 1)[1].strip()
+            )
+        )
+        for name in REVIEW_TRAILERS
+    }
+
+
+def merge_review_trailers(
+    *sources: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    return {
+        name: list(
+            dict.fromkeys(
+                value
+                for source in sources
+                for value in source.get(name, [])
+                if value
+            )
+        )
+        for name in REVIEW_TRAILERS
+    }
+
+
+def cached_patch_trailer_index(
+    mail_cache_root: Path | None,
+) -> dict[str, dict[str, dict[str, list[str]]]]:
+    index: dict[str, dict[str, dict[str, list[str]]]] = {
+        "message_ids": {},
+        "subjects": {},
+    }
+    if not mail_cache_root or not mail_cache_root.exists():
+        return index
+
+    messages: dict[str, dict[str, Any]] = {}
+    for path in mail_cache_root.rglob("*"):
+        if not path.is_file() or path.name.startswith(".") or path.suffix == ".json":
+            continue
+        box: mailbox.mbox | None = None
+        try:
+            box = mailbox.mbox(path, create=False)
+            for message in box:
+                message_id = str(message.get("Message-ID", "")).strip().strip("<>")
+                if not message_id:
+                    continue
+                current = messages.setdefault(
+                    message_id,
+                    {
+                        "subject": str(message.get("Subject", "")),
+                        "parent": message_id_from_text(
+                            str(message.get("In-Reply-To", ""))
+                        ),
+                        "trailers": {name: [] for name in REVIEW_TRAILERS},
+                    },
+                )
+                current["trailers"] = merge_review_trailers(
+                    current["trailers"], review_trailers(message_text(message))
+                )
+        except (OSError, mailbox.Error):
+            continue
+        finally:
+            if box is not None:
+                box.close()
+
+    patch_ids = {
+        message_id
+        for message_id, item in messages.items()
+        if (metadata := patch_subject_metadata(str(item["subject"])))
+        and metadata["index"] != 0
+    }
+    for message_id, item in messages.items():
+        target = message_id
+        visited: set[str] = set()
+        while target not in patch_ids and target not in visited:
+            visited.add(target)
+            parent = messages.get(target, {}).get("parent")
+            if not parent:
+                target = ""
+                break
+            target = str(parent)
+        if not target or target not in patch_ids:
+            continue
+        existing = index["message_ids"].get(
+            target, {name: [] for name in REVIEW_TRAILERS}
+        )
+        index["message_ids"][target] = merge_review_trailers(
+            existing, item["trailers"]
+        )
+
+    for message_id in patch_ids:
+        subject = normalize_patch_subject(str(messages[message_id]["subject"]))
+        if not subject:
+            continue
+        existing = index["subjects"].get(
+            subject, {name: [] for name in REVIEW_TRAILERS}
+        )
+        index["subjects"][subject] = merge_review_trailers(
+            existing, index["message_ids"].get(message_id, {})
+        )
+    return index
+
+
+def resolved_review_trailers(
+    message_ids: list[str],
+    subject: str,
+    commit_trailers: dict[str, list[str]],
+    trailer_index: dict[str, dict[str, dict[str, list[str]]]],
+) -> dict[str, list[str]]:
+    matched = [
+        trailer_index.get("message_ids", {}).get(message_id, {})
+        for message_id in message_ids
+        if message_id in trailer_index.get("message_ids", {})
+    ]
+    if not matched and not message_ids:
+        matched = [
+            trailer_index.get("subjects", {}).get(
+                normalize_patch_subject(subject), {}
+            )
+        ]
+    return merge_review_trailers(commit_trailers, *matched)
+
+
+def resolved_patch_version(
+    message_ids: list[str],
+    subject: str,
+    tracking: dict[str, Any] | None,
+    version_index: dict[str, dict[str, Any]],
+) -> int | None:
+    message_versions = [
+        version_index.get("message_ids", {}).get(message_id, 0)
+        for message_id in message_ids
+    ]
+    exact_version = max(message_versions, default=0)
+    if exact_version:
+        return exact_version
+    subject_version = version_index.get("subjects", {}).get(
+        normalize_patch_subject(subject), 0
+    )
+    if subject_version:
+        return subject_version
+    return int(tracking["version"]) if tracking else None
+
+
+def reference_patch_version(
+    message_ids: list[str],
+    tracking: dict[str, Any],
+    version_index: dict[str, dict[str, Any]],
+) -> int:
+    exact_versions = [
+        version_index.get("message_ids", {}).get(message_id, 0)
+        for message_id in message_ids
+    ]
+    return max(exact_versions, default=0) or int(tracking["version"])
 
 
 def is_series_representative(subject: str) -> bool:
@@ -462,6 +752,31 @@ def run_git(
     return result
 
 
+def stable_patch_id(
+    repo: Path,
+    commit_sha: str,
+    log_path: Path | None = None,
+) -> str | None:
+    patch = run_git(
+        ["show", "--pretty=format:", "--binary", commit_sha],
+        cwd=repo,
+        log_path=log_path,
+    ).stdout
+    result = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        input=patch,
+        text=True,
+        errors="replace",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.split()
+    return fields[0] if fields else None
+
+
 def conflict_files_from_error(error: str) -> list[str]:
     return sorted(
         set(
@@ -473,6 +788,444 @@ def conflict_files_from_error(error: str) -> list[str]:
             )
         )
     )
+
+
+def patch_paths_from_diff(patch: str) -> list[str]:
+    paths: set[str] = set()
+    for line in patch.splitlines():
+        match = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        if match:
+            for path in match.groups():
+                if path != "/dev/null":
+                    paths.add(path)
+    return sorted(paths)
+
+
+def current_failed_patch_paths(
+    worktree: Path,
+    operation: str,
+    log_path: Path | None = None,
+) -> list[str]:
+    try:
+        if operation == "am":
+            patch = run_git(
+                ["am", "--show-current-patch=diff"],
+                cwd=worktree,
+                log_path=log_path,
+            ).stdout
+            return patch_paths_from_diff(patch)
+        return run_git(
+            ["show", "--format=", "--name-only", "CHERRY_PICK_HEAD"],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.splitlines()
+    except AgentError:
+        return []
+
+
+def ai_resolution_cache_entry(
+    worktree: Path,
+    subject: str,
+    conflict_files: list[str],
+    operation: str,
+    log_path: Path | None = None,
+) -> Path:
+    git_dir = Path(
+        run_git(
+            ["rev-parse", "--absolute-git-dir"],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.strip()
+    )
+    rerere_cache = git_dir / "rr-cache"
+    shared_git_dir = rerere_cache.resolve().parent if rerere_cache.exists() else git_dir
+    digest = hashlib.sha256()
+    digest.update(f"v{AI_RESOLUTION_CACHE_VERSION}".encode("ascii"))
+    digest.update(b"\0")
+    digest.update(operation.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(subject.encode("utf-8", errors="replace"))
+    root = worktree.resolve()
+    for relative in sorted(conflict_files):
+        digest.update(b"\0")
+        digest.update(relative.encode("utf-8", errors="replace"))
+        path = (worktree / relative).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise AgentError(f"conflict path escapes candidate tree: {relative}") from exc
+        if path.exists():
+            digest.update(b"\1")
+            digest.update(path.read_bytes())
+        else:
+            digest.update(b"\0")
+    return shared_git_dir / "ai-resolutions" / digest.hexdigest()
+
+
+def current_conflicting_patch(
+    worktree: Path,
+    operation: str,
+    log_path: Path | None = None,
+) -> str:
+    try:
+        if operation == "am":
+            return run_git(
+                ["am", "--show-current-patch=diff"],
+                cwd=worktree,
+                log_path=log_path,
+            ).stdout
+        if operation == "cherry-pick":
+            return run_git(
+                ["show", "--format=", "--no-ext-diff", "CHERRY_PICK_HEAD"],
+                cwd=worktree,
+                log_path=log_path,
+            ).stdout
+    except AgentError:
+        pass
+    return ""
+
+
+def patch_is_already_applied(worktree: Path, patch: str) -> bool:
+    if not patch.strip():
+        return False
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix="linux-next-agent-reverse-",
+        suffix=".patch",
+        dir=worktree.parent,
+        delete=False,
+    ) as handle:
+        handle.write(patch)
+        patch_path = Path(handle.name)
+    try:
+        result = git(
+            ["apply", "--reverse", "--check", str(patch_path)],
+            cwd=worktree,
+        )
+        return result.returncode == 0
+    finally:
+        patch_path.unlink(missing_ok=True)
+
+
+def restore_ai_resolution(
+    worktree: Path,
+    entry: Path,
+    conflict_files: list[str],
+) -> bool:
+    manifest_path = entry / "manifest.json"
+    if not manifest_path.exists():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    records = manifest.get("files", [])
+    if {str(item.get("path", "")) for item in records} != set(conflict_files):
+        return False
+    root = worktree.resolve()
+    for item in records:
+        relative = str(item["path"])
+        destination = (worktree / relative).resolve()
+        try:
+            destination.relative_to(root)
+        except ValueError:
+            return False
+        if item.get("exists"):
+            source = entry / "files" / relative
+            if not source.is_file():
+                return False
+            ensure_dir(destination.parent)
+            shutil.copyfile(source, destination)
+        elif destination.exists():
+            destination.unlink()
+    return True
+
+
+def store_ai_resolution(
+    worktree: Path,
+    entry: Path,
+    subject: str,
+    operation: str,
+    conflict_files: list[str],
+) -> None:
+    records: list[dict[str, Any]] = []
+    root = worktree.resolve()
+    for relative in conflict_files:
+        source = (worktree / relative).resolve()
+        try:
+            source.relative_to(root)
+        except ValueError as exc:
+            raise AgentError(f"conflict path escapes candidate tree: {relative}") from exc
+        exists = source.is_file()
+        records.append({"path": relative, "exists": exists})
+        if exists:
+            destination = entry / "files" / relative
+            ensure_dir(destination.parent)
+            shutil.copyfile(source, destination)
+    atomic_write_json(
+        entry / "manifest.json",
+        {
+            "created_at": now_utc(),
+            "operation": operation,
+            "subject": display_patch_subject(subject),
+            "files": records,
+        },
+    )
+
+
+def resolve_conflict_with_external(
+    worktree: Path,
+    subject: str,
+    conflict_files: list[str],
+    operation: str,
+    log_path: Path | None = None,
+    resolver: dict[str, Any] | None = None,
+    _retry_empty: bool = False,
+) -> dict[str, Any]:
+    if not conflict_files:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": "Git did not report any unresolved files",
+        }
+
+    cache_entry = ai_resolution_cache_entry(
+        worktree,
+        subject,
+        conflict_files,
+        operation,
+        log_path=log_path,
+    )
+    before_untracked = set(
+        run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.splitlines()
+    )
+    cache_hit = restore_ai_resolution(worktree, cache_entry, conflict_files)
+    resolver_log = (
+        log_path.with_name("conflict-resolver.log")
+        if log_path
+        else worktree.parent / "logs" / "conflict-resolver.log"
+    )
+    if not cache_hit:
+        if not resolver:
+            return {
+                "status": "disabled",
+                "resolution": "external-resolver",
+                "error": "codex and claude were not found in PATH",
+            }
+        reference_refs = run_git(
+            [
+                "for-each-ref",
+                "--format=%(refname) @ %(objectname)",
+                "refs/remotes/reference",
+            ],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.splitlines()
+        reference_context = (
+            "\n".join(f"- {ref}" for ref in reference_refs)
+            if reference_refs
+            else "- none"
+        )
+        file_list = "\n".join(f"- {path}" for path in conflict_files)
+        retry_guidance = ""
+        if _retry_empty:
+            retry_guidance = """
+Your previous attempt produced no effective change, but Git proved that the patch is not already
+present. Re-evaluate where the patch's intended behavior belongs in the current tree and perform
+the required forward-port. Do not report success without an effective source change.
+"""
+        prompt = f"""Resolve this Linux kernel Git {operation} conflict.
+
+Patch: {display_patch_subject(subject)}
+Files requiring resolution or manual patch replay:
+{file_list}
+
+Known platform reference branches:
+{reference_context}
+
+Inspect the current tree, the conflict stages, and the patch being applied. Preserve both the
+current linux-next changes and the patch's intended behavior. Prefer editing the files listed
+above. If the relevant code, definition, or API moved in linux-next, you may also edit the minimum
+additional existing tracked files required to forward-port the patch correctly. Do not create
+unrelated files. If Git could not create conflict stages, manually apply the current patch's
+intended changes. Remove all conflict markers and leave the files in a buildable, coherent state.
+Use `git show <reference-ref>:<path>` and `git diff <reference-ref> -- <path>` to inspect the
+platform's known working implementation when reference branches are listed. Treat that branch as
+strong implementation evidence while retaining newer linux-next changes and newer mail revisions.
+Do not run git add, git commit, git am/cherry-pick --continue, --skip, --abort, reset, checkout,
+or clean. Finish after editing the required files.
+{retry_guidance}
+"""
+        ensure_dir(resolver_log.parent)
+        command = [
+            item.replace("{worktree}", str(worktree)).replace("{prompt}", prompt)
+            for item in resolver["command"]
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=worktree,
+                text=True,
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=resolver["timeout_seconds"],
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            with resolver_log.open("a", encoding="utf-8") as handle:
+                handle.write(f"{now_utc()} {display_patch_subject(subject)}\n{exc}\n")
+            return {
+                "status": "failed",
+                "resolution": "external-resolver",
+                "error": str(exc),
+                "log": str(resolver_log),
+            }
+        with resolver_log.open("a", encoding="utf-8") as handle:
+            handle.write(f"{now_utc()} {display_patch_subject(subject)}\n")
+            if result.stdout:
+                handle.write(result.stdout)
+                if not result.stdout.endswith("\n"):
+                    handle.write("\n")
+            if result.stderr:
+                handle.write(result.stderr)
+                if not result.stderr.endswith("\n"):
+                    handle.write("\n")
+        if result.returncode != 0:
+            return {
+                "status": "failed",
+                "resolution": "external-resolver",
+                "error": f"conflict resolver exited with status {result.returncode}",
+                "log": str(resolver_log),
+            }
+
+    after_untracked = set(
+        run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.splitlines()
+    )
+    created = sorted((after_untracked - before_untracked) - set(conflict_files))
+    if created:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": f"conflict resolver created unexpected files: {', '.join(created)}",
+            "log": str(resolver_log),
+        }
+    unstaged = set(
+        run_git(["diff", "--name-only"], cwd=worktree, log_path=log_path).stdout.splitlines()
+    )
+    additional = sorted(unstaged - set(conflict_files))
+    if len(additional) > 32:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": f"conflict resolver modified too many additional files: {len(additional)}",
+            "log": str(resolver_log),
+        }
+    untracked_additional: list[str] = []
+    for relative in additional:
+        tracked = git(
+            ["ls-files", "--error-unmatch", "--", relative],
+            cwd=worktree,
+        )
+        if tracked.returncode != 0:
+            untracked_additional.append(relative)
+    if untracked_additional:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": (
+                "conflict resolver modified files that are not tracked: "
+                + ", ".join(untracked_additional)
+            ),
+            "log": str(resolver_log),
+        }
+    resolved_files = sorted(set(conflict_files) | set(additional))
+    try:
+        run_git(["diff", "--check"], cwd=worktree, log_path=log_path)
+        run_git(["add", "--", *resolved_files], cwd=worktree, log_path=log_path)
+        run_git(["diff", "--cached", "--check"], cwd=worktree, log_path=log_path)
+    except AgentError as exc:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": str(exc),
+            "log": str(resolver_log),
+        }
+    remaining = run_git(
+        ["diff", "--name-only", "--diff-filter=U"],
+        cwd=worktree,
+        log_path=log_path,
+    ).stdout.splitlines()
+    if remaining:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": f"unresolved files remain: {', '.join(remaining)}",
+            "log": str(resolver_log),
+        }
+    staged = git(["diff", "--cached", "--quiet"], cwd=worktree)
+    if staged.returncode not in {0, 1}:
+        return {
+            "status": "failed",
+            "resolution": "external-resolver",
+            "error": staged.stderr.strip() or "failed to inspect resolver changes",
+            "log": str(resolver_log),
+        }
+    empty = staged.returncode == 0
+    if empty:
+        patch = current_conflicting_patch(
+            worktree,
+            operation,
+            log_path=log_path,
+        )
+        if not patch_is_already_applied(worktree, patch):
+            if cache_hit:
+                shutil.rmtree(cache_entry, ignore_errors=True)
+            if not _retry_empty:
+                return resolve_conflict_with_external(
+                    worktree,
+                    subject,
+                    conflict_files,
+                    operation,
+                    log_path=log_path,
+                    resolver=resolver,
+                    _retry_empty=True,
+                )
+            return {
+                "status": "failed",
+                "resolution": "external-resolver",
+                "error": (
+                    "conflict resolver produced no effective change and Git cannot prove "
+                    "that the patch is already applied"
+                ),
+                "log": str(resolver_log),
+            }
+    if not cache_hit and not additional:
+        store_ai_resolution(
+            worktree,
+            cache_entry,
+            subject,
+            operation,
+            conflict_files,
+        )
+    resolution = "resolver-cache" if cache_hit else "external-resolver"
+    return {
+        "status": "resolved",
+        "resolution": f"{resolution}-already-applied" if empty else resolution,
+        "empty": empty,
+        "files": resolved_files,
+        "log": str(resolver_log) if not cache_hit else None,
+        "cache": str(cache_entry) if not additional else None,
+    }
 
 
 def ensure_bare_cache(cache: Path, log_path: Path | None = None) -> None:
@@ -518,6 +1271,50 @@ def remote_tags(
     return sorted(set(tags))
 
 
+def kernel_tag_version(tag: str) -> tuple[int, int, int | None] | None:
+    match = KERNEL_TAG_RE.fullmatch(tag)
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)) if match.group(3) else None,
+    )
+
+
+def next_kernel_version(version: tuple[int, int]) -> tuple[int, int]:
+    major, minor = version
+    return (major + 1, 0) if minor >= 19 else (major, minor + 1)
+
+
+def select_release_cycle(tags: list[str]) -> dict[str, str]:
+    rc1_tags = [
+        (parsed[:2], tag)
+        for tag in tags
+        if (parsed := kernel_tag_version(tag)) and parsed[2] == 1
+    ]
+    if not rc1_tags:
+        raise AgentError("mainline remote has no vX.Y-rc1 tag")
+    release_version, rc1_tag = max(rc1_tags)
+    final_tags = [
+        (parsed[:2], tag)
+        for tag in tags
+        if (parsed := kernel_tag_version(tag))
+        and parsed[2] is None
+        and parsed[:2] < release_version
+    ]
+    if not final_tags:
+        raise AgentError(f"no final release tag precedes {rc1_tag}")
+    _, previous_final = max(final_tags)
+    likely_next = next_kernel_version(release_version)
+    return {
+        "rc1_tag": rc1_tag,
+        "release": f"{release_version[0]}.{release_version[1]}",
+        "previous_final": previous_final,
+        "likely_next": f"{likely_next[0]}.{likely_next[1]}",
+    }
+
+
 def remote_heads(
     cache: Path,
     remote: str,
@@ -561,6 +1358,45 @@ def fetch_base(
         log_path=log_path,
     ).stdout.strip()
     return {"tag": selected, "sha": sha}
+
+
+def fetch_mainline_cycle(
+    cache: Path,
+    config: dict[str, Any],
+    log_path: Path | None = None,
+) -> dict[str, str]:
+    url = str(config.get("url") or DEFAULT_MAINLINE_URL)
+    branch = str(config.get("branch") or "master")
+    configure_remote(cache, "mainline", url, log_path=log_path)
+    tags = remote_tags(cache, "mainline", "v*", log_path=log_path)
+    cycle = select_release_cycle(tags)
+    run_git(
+        [
+            "fetch",
+            "--force",
+            "--no-tags",
+            "mainline",
+            f"+refs/heads/{branch}:refs/remotes/mainline/{branch}",
+            f"+refs/tags/{cycle['rc1_tag']}:refs/tags/{cycle['rc1_tag']}",
+            f"+refs/tags/{cycle['previous_final']}:refs/tags/{cycle['previous_final']}",
+        ],
+        cwd=cache,
+        log_path=log_path,
+    )
+    mainline_ref = f"refs/remotes/mainline/{branch}"
+    cycle.update(
+        {
+            "url": url,
+            "branch": branch,
+            "mainline_ref": mainline_ref,
+            "mainline_sha": run_git(
+                ["rev-parse", f"{mainline_ref}^{{commit}}"],
+                cwd=cache,
+                log_path=log_path,
+            ).stdout.strip(),
+        }
+    )
+    return cycle
 
 
 def select_reference_branches(
@@ -654,12 +1490,90 @@ def create_candidate_worktree(
     if destination.exists() and any(destination.iterdir()):
         raise AgentError(f"candidate worktree path is not empty: {destination}")
     run_git(
-        ["worktree", "add", "-b", branch, str(destination), f"refs/tags/{base_tag}"],
+        [
+            "clone",
+            "--shared",
+            "--no-checkout",
+            "--single-branch",
+            "--branch",
+            base_tag,
+            str(cache),
+            str(destination),
+        ],
         cwd=cache,
         log_path=log_path,
     )
+    run_git(
+        ["checkout", "-B", branch, f"refs/tags/{base_tag}"],
+        cwd=destination,
+        log_path=log_path,
+    )
+    run_git(["config", "log.decorate", "false"], cwd=destination, log_path=log_path)
+    run_git(["config", "rerere.enabled", "true"], cwd=destination, log_path=log_path)
+    run_git(["config", "rerere.autoupdate", "true"], cwd=destination, log_path=log_path)
+    git_dir = Path(
+        run_git(
+            ["rev-parse", "--absolute-git-dir"],
+            cwd=destination,
+            log_path=log_path,
+        ).stdout.strip()
+    )
+    shared_rerere = cache.resolve() / "rr-cache"
+    ensure_dir(shared_rerere)
+    local_rerere = git_dir / "rr-cache"
+    if local_rerere.is_symlink():
+        if local_rerere.resolve() != shared_rerere:
+            raise AgentError(f"candidate rerere cache points elsewhere: {local_rerere}")
+    elif local_rerere.exists():
+        if any(local_rerere.iterdir()):
+            raise AgentError(f"candidate rerere cache is not empty: {local_rerere}")
+        local_rerere.rmdir()
+        local_rerere.symlink_to(shared_rerere, target_is_directory=True)
+    else:
+        local_rerere.symlink_to(shared_rerere, target_is_directory=True)
     sha = run_git(["rev-parse", "HEAD"], cwd=destination, log_path=log_path).stdout.strip()
     return {"branch": branch, "sha": sha, "path": str(destination)}
+
+
+def finalize_candidate_repository(
+    cache: Path,
+    worktree: Path,
+    branch: str,
+    base_sha: str,
+    log_path: Path | None = None,
+) -> None:
+    run_git(
+        ["push", "--force", str(cache), f"HEAD:refs/heads/{branch}"],
+        cwd=worktree,
+        log_path=log_path,
+    )
+    git_dir = run_git(
+        ["rev-parse", "--git-dir"], cwd=worktree, log_path=log_path
+    ).stdout.strip()
+    git_dir_path = Path(git_dir)
+    if not git_dir_path.is_absolute():
+        git_dir_path = worktree / git_dir_path
+    ensure_dir(git_dir_path)
+    shallow_path = git_dir_path / "shallow"
+    shallow_path.write_text(f"{base_sha}\n", encoding="utf-8")
+
+
+def install_candidate_reference_refs(
+    worktree: Path,
+    references: list[dict[str, str]],
+    log_path: Path | None = None,
+) -> None:
+    for reference in references:
+        branch = str(reference["branch"])
+        run_git(
+            [
+                "update-ref",
+                f"refs/remotes/reference/{branch}",
+                str(reference["sha"]),
+            ],
+            cwd=worktree,
+            log_path=log_path,
+        )
 
 
 def reference_stack(
@@ -672,7 +1586,7 @@ def reference_stack(
             "log",
             "--first-parent",
             "--max-count=4096",
-            "--format=%H%x09%P%x09%aI%x09%s",
+            "--format=%H%x09%P%x09%aI%x09%an%x09%ae%x09%s",
             reference_ref,
         ],
         cwd=cache,
@@ -681,10 +1595,10 @@ def reference_stack(
     newest_first: list[dict[str, str]] = []
     stack_base: dict[str, str] | None = None
     for line in result.stdout.splitlines():
-        fields = line.split("\t", 3)
-        if len(fields) != 4:
+        fields = line.split("\t", 5)
+        if len(fields) != 6:
             continue
-        sha, parents, author_date, subject = fields
+        sha, parents, author_date, author_name, author_email, subject = fields
         prefix = subject.split(":", 1)[0]
         if prefix in REFERENCE_PATCH_PREFIXES:
             newest_first.append(
@@ -693,11 +1607,19 @@ def reference_stack(
                     "parents": parents,
                     "subject": subject,
                     "author_date": author_date,
+                    "author_name": author_name,
+                    "author_email": author_email,
                     "classification": prefix,
                 }
             )
             continue
-        stack_base = {"sha": sha, "subject": subject, "author_date": author_date}
+        stack_base = {
+            "sha": sha,
+            "subject": subject,
+            "author_date": author_date,
+            "author_name": author_name,
+            "author_email": author_email,
+        }
         break
     if not newest_first:
         raise AgentError(f"no classified patch stack found at {reference_ref}")
@@ -738,9 +1660,12 @@ def reference_message_ids(
 def enrich_reference_tracking(
     cache: Path,
     stacks: list[dict[str, Any]],
+    mail_cache_root: Path | None = None,
     log_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     series: list[dict[str, Any]] = []
+    version_index = cached_patch_version_index(mail_cache_root)
+    trailer_index = cached_patch_trailer_index(mail_cache_root)
     for stack in stacks:
         current: dict[str, Any] | None = None
         for commit in stack["commits"]:
@@ -749,13 +1674,32 @@ def enrich_reference_tracking(
                 cwd=cache,
                 log_path=log_path,
             ).stdout
-            message_ids = [
-                unquote(match.group(1)) for match in LORE_MESSAGE_RE.finditer(body)
-            ]
+            message_ids = reference_commit_message_ids(body)
             tracking = message_id_tracking(message_ids[0]) if message_ids else None
+            if tracking:
+                tracking = {
+                    **tracking,
+                    # Reference lineage must not inherit a newer version merely
+                    # because another cached patch has the same Subject.
+                    "version": reference_patch_version(
+                        message_ids, tracking, version_index
+                    ),
+                }
+                mail_index = version_index.get("indices", {}).get(message_ids[0])
+                if mail_index is not None:
+                    tracking["index"] = mail_index
             commit["normalized_subject"] = normalize_patch_subject(commit["subject"])
             commit["message_ids"] = message_ids
             commit["tracking"] = tracking
+            commit["patch_id"] = stable_patch_id(
+                cache, commit["sha"], log_path=log_path
+            )
+            commit["trailers"] = resolved_review_trailers(
+                message_ids,
+                commit["subject"],
+                review_trailers(body),
+                trailer_index,
+            )
             key = tracking["series_key"] if tracking else None
             if not key:
                 current = None
@@ -844,6 +1788,10 @@ def load_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 
 def platform_stack_state_path(paths: Paths, platform: str) -> Path:
     return paths.state / f"{platform}.stack.json"
+
+
+def platform_upstream_state_path(paths: Paths, platform: str) -> Path:
+    return paths.state / f"{platform}.upstream.json"
 
 
 def home_drop_list_path() -> Path:
@@ -1240,6 +2188,65 @@ def parse_apply_mbox(path: Path) -> dict[str, Any]:
     }
 
 
+def select_apply_mbox(
+    source: Path,
+    destination: Path,
+    indices: set[int],
+) -> dict[str, Any]:
+    ensure_dir(destination.parent)
+    destination.unlink(missing_ok=True)
+    source_box: mailbox.mbox | None = None
+    target_box: mailbox.mbox | None = None
+    try:
+        source_box = mailbox.mbox(source, create=False)
+        target_box = mailbox.mbox(destination, create=True)
+        for message in source_box:
+            metadata = patch_subject_metadata(str(message.get("Subject", "")))
+            if metadata and metadata["index"] in indices:
+                target_box.add(message)
+        target_box.flush()
+    except (OSError, mailbox.Error) as exc:
+        raise AgentError(f"failed to select patches from {source}: {exc}") from exc
+    finally:
+        if source_box is not None:
+            source_box.close()
+        if target_box is not None:
+            target_box.close()
+    selected = parse_apply_mbox(destination)
+    selected_indices = {patch["index"] for patch in selected["patches"]}
+    if selected_indices != indices:
+        raise AgentError(
+            f"selected mail indices {sorted(selected_indices)} do not match "
+            f"reference indices {sorted(indices)}"
+        )
+    return selected
+
+
+def message_id_exists_in_history(
+    worktree: Path,
+    message_id: str,
+    log_path: Path | None = None,
+    base_revision: str | None = None,
+) -> bool:
+    if not message_id:
+        return False
+    revision = f"{base_revision}..HEAD" if base_revision else "HEAD"
+    return bool(
+        run_git(
+            [
+                "log",
+                "-1",
+                "--format=%H",
+                "--fixed-strings",
+                f"--grep={message_id}",
+                revision,
+            ],
+            cwd=worktree,
+            log_path=log_path,
+        ).stdout.strip()
+    )
+
+
 def prepare_latest_revision(
     message_id: str,
     destination: Path,
@@ -1476,6 +2483,7 @@ def plan_tracked_revision_upgrades(
     mail_cache_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     mail_cache_root = mail_cache_root or run_path / "cache"
+    version_index = cached_patch_version_index(mail_cache_root)
     observed: dict[str, list[str]] = {}
     for mailing_list in lore.get("lists", []):
         for patch in mailing_list.get("observed_patches", []):
@@ -1491,26 +2499,25 @@ def plan_tracked_revision_upgrades(
         classifications = {commit["classification"] for commit in series["commits"]}
         if not classifications <= {"FROMLIST", "PENDING"}:
             continue
+        branch_statuses = statuses_by_branch.get(series["branch"], {})
+        selected_commits = [
+            commit
+            for commit in series["commits"]
+            if branch_statuses.get(commit["sha"]) == "apply"
+        ]
         record: dict[str, Any] = {
             "id": series["id"],
             "branch": series["branch"],
             "old_version": series["version"],
             "old_message_ids": series["message_ids"],
-            "old_commits": [commit["sha"] for commit in series["commits"]],
+            "old_commits": [commit["sha"] for commit in selected_commits],
             "matched_subjects": matching_subjects,
+            "reference_partial": not series["complete"],
         }
-        if not series["complete"]:
+        if not selected_commits:
             record.update(
-                status="ambiguous",
-                reason="reference contains only a partial series",
-            )
-            results.append(record)
-            continue
-        branch_statuses = statuses_by_branch.get(series["branch"], {})
-        if any(branch_statuses.get(commit["sha"]) != "apply" for commit in series["commits"]):
-            record.update(
-                status="ambiguous",
-                reason="one or more old revision patches are already upstream",
+                status="current",
+                reason="all tracked mail patches are already upstream or dropped",
             )
             results.append(record)
             continue
@@ -1524,9 +2531,24 @@ def plan_tracked_revision_upgrades(
         if title.split(":", 1)[0] in REFERENCE_PATCH_PREFIXES and ":" in title:
             title = title.split(":", 1)[1].strip()
         record["title"] = title
+        source_message_id = source_commit["tracking"]["message_id"]
+        cached_candidates = [
+            (
+                int(version_index.get("subjects", {}).get(subject, 0)),
+                str(
+                    version_index.get("subject_message_ids", {}).get(subject, "")
+                ),
+            )
+            for subject in series.get("normalized_subjects", [])
+        ]
+        cached_version, cached_message_id = max(
+            cached_candidates, default=(0, "")
+        )
+        if cached_version > int(series["version"]) and cached_message_id:
+            source_message_id = cached_message_id
         try:
             prepared = prepare_latest_revision(
-                source_commit["tracking"]["message_id"],
+                source_message_id,
                 mail_cache_directory(
                     mail_cache_root,
                     "prepared",
@@ -1534,7 +2556,7 @@ def plan_tracked_revision_upgrades(
                 ),
                 f"tracked-{series['id']}",
                 run_path / "logs" / "b4.log",
-                refresh=bool(matching_subjects),
+                refresh=bool(matching_subjects) or cached_version > int(series["version"]),
             )
         except AgentError as exc:
             record.update(status="failed", reason=str(exc))
@@ -1544,28 +2566,88 @@ def plan_tracked_revision_upgrades(
         record["new_message_ids"] = [
             patch["message_id"] for patch in prepared["patches"]
         ]
-        record["mbox"] = prepared["path"]
-        if prepared["version"] <= series["version"]:
-            record.update(status="current", reason="b4 found no newer revision")
-        elif len(prepared["patches"]) != len(series["commits"]):
+        prepared_by_subject: dict[str, list[int]] = {}
+        for patch in prepared["patches"]:
+            normalized = str(patch.get("normalized_subject", "")) or normalize_patch_subject(
+                str(patch.get("subject", ""))
+            )
+            if normalized:
+                prepared_by_subject.setdefault(normalized, []).append(
+                    int(patch["index"])
+                )
+        old_subjects = {
+            str(commit.get("normalized_subject", ""))
+            for commit in selected_commits
+            if commit.get("normalized_subject")
+        }
+        prepared_subjects = set(prepared_by_subject)
+        matched_indices: list[int] = []
+        for commit in selected_commits:
+            matches = prepared_by_subject.get(
+                str(commit.get("normalized_subject", "")), []
+            )
+            if len(matches) == 1:
+                matched_indices.append(matches[0])
+        complete_subject_lineage = (
+            len(matched_indices) == len(selected_commits)
+            and len(set(matched_indices)) == len(selected_commits)
+        )
+        prepared_subject_lineage = (
+            bool(prepared_subjects)
+            and prepared_subjects <= old_subjects
+            and all(len(indices) == 1 for indices in prepared_by_subject.values())
+        )
+        if complete_subject_lineage:
+            selected_indices = set(matched_indices)
+        else:
+            selected_indices = {
+                int(commit["tracking"]["index"]) for commit in selected_commits
+            }
+        prepared_indices = {int(patch["index"]) for patch in prepared["patches"]}
+        if (
+            series["complete"]
+            and (complete_subject_lineage or prepared_subject_lineage)
+            and prepared["version"] > series["version"]
+        ):
+            selected_indices = prepared_indices
+            removed_subjects = old_subjects - prepared_subjects
+            if removed_subjects:
+                record["removed_subjects"] = sorted(removed_subjects)
+        if not selected_indices <= prepared_indices:
             record.update(
                 status="ambiguous",
                 reason=(
-                    f"patch count changed from {len(series['commits'])} "
-                    f"to {len(prepared['patches'])}"
+                    "latest mail is missing tracked patch indices "
+                    f"{sorted(selected_indices - prepared_indices)}"
                 ),
             )
         else:
-            indices = sorted(patch["index"] for patch in prepared["patches"])
-            if indices != list(range(1, len(prepared["patches"]) + 1)):
-                record.update(
-                    status="ambiguous",
-                    reason="new revision is incomplete",
+            selected = prepared
+            if selected_indices != prepared_indices:
+                selection_key = hashlib.sha256(
+                    ",".join(str(index) for index in sorted(selected_indices)).encode(
+                        "utf-8"
+                    )
+                ).hexdigest()[:8]
+                selected = select_apply_mbox(
+                    Path(prepared["path"]),
+                    run_path
+                    / "artifacts"
+                    / "mail"
+                    / f"tracked-{series['id']}-{selection_key}.mbx",
+                    selected_indices,
                 )
-            else:
+            record["mbox"] = selected["path"]
+            record["selected_indices"] = sorted(selected_indices)
+            if prepared["version"] > series["version"]:
                 record.update(
                     status="upgrade",
                     reason=f"b4 confirmed v{series['version']} -> v{prepared['version']}",
+                )
+            else:
+                record.update(
+                    status="mail",
+                    reason=f"replay public mail revision v{prepared['version']}",
                 )
         results.append(record)
     return results
@@ -1583,6 +2665,11 @@ def relevance_terms(profile: dict[str, Any]) -> list[str]:
         if len(term) >= 3 and term not in terms:
             terms.append(term)
     return terms
+
+
+def relevance_term_matches(term: str, text: str) -> bool:
+    pattern = rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
+    return bool(re.search(pattern, text, re.IGNORECASE))
 
 
 def subject_is_rfc(subject: str) -> bool:
@@ -1652,7 +2739,7 @@ def prepared_series_relevance(
             term
             for member in discovery["members"]
             for term in terms
-            if term in str(member.get("subject", "")).casefold()
+            if relevance_term_matches(term, str(member.get("subject", "")))
         }
     )
     path_hits = sorted(
@@ -1660,7 +2747,7 @@ def prepared_series_relevance(
             path
             for patch in prepared["patches"]
             for path in patch.get("touched_paths", [])
-            if any(term in path.casefold() for term in terms)
+            if any(relevance_term_matches(term, path) for term in terms)
         }
     )
     added_line_hits: list[str] = []
@@ -1668,8 +2755,7 @@ def prepared_series_relevance(
         for line in str(patch.get("content", "")).splitlines():
             if not line.startswith("+") or line.startswith("+++"):
                 continue
-            lowered = line.casefold()
-            if any(term in lowered for term in terms):
+            if any(relevance_term_matches(term, line) for term in terms):
                 added_line_hits.append(line[:240])
                 if len(added_line_hits) >= 20:
                     break
@@ -1722,7 +2808,7 @@ def plan_new_mail_series(
             "updated": discovery["updated"],
         }
         if not any(
-            term in str(item.get("subject", "")).casefold()
+            relevance_term_matches(term, str(item.get("subject", "")))
             for item in discovery["members"]
             for term in terms
         ):
@@ -1785,6 +2871,49 @@ def plan_new_mail_series(
     return results
 
 
+def classify_new_series_against_base(
+    cache: Path,
+    base_ref: str,
+    plans: list[dict[str, Any]],
+    log_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    for plan in plans:
+        if plan.get("status") != "new":
+            continue
+        message_ids = [str(value) for value in plan.get("message_ids", []) if value]
+        if not message_ids:
+            continue
+        upstream_shas: list[str] = []
+        for message_id in message_ids:
+            result = run_git(
+                [
+                    "log",
+                    "-1",
+                    "--format=%H",
+                    "--fixed-strings",
+                    f"--grep={message_id}",
+                    base_ref,
+                ],
+                cwd=cache,
+                log_path=log_path,
+            ).stdout.strip()
+            if result:
+                upstream_shas.append(result)
+        if len(upstream_shas) == len(message_ids):
+            plan.update(
+                status="upstreamed",
+                reason="all series patches are already in linux-next",
+                upstream_shas=upstream_shas,
+            )
+        elif upstream_shas:
+            plan.update(
+                status="ambiguous",
+                reason="series is partially present in linux-next",
+                upstream_shas=upstream_shas,
+            )
+    return plans
+
+
 def cherry_status(
     cache: Path,
     base_ref: str,
@@ -1805,6 +2934,854 @@ def cherry_status(
     return statuses
 
 
+def single_commit_upstreamed(
+    cache: Path,
+    upstream_ref: str,
+    commit_sha: str,
+    log_path: Path | None = None,
+) -> bool | None:
+    try:
+        parent = run_git(
+            ["rev-parse", f"{commit_sha}^"], cwd=cache, log_path=log_path
+        ).stdout.strip()
+        statuses = cherry_status(
+            cache, upstream_ref, commit_sha, parent, log_path=log_path
+        )
+    except AgentError:
+        return None
+    status = statuses.get(commit_sha)
+    return status == "upstreamed" if status else None
+
+
+def tracked_message_id(commit: dict[str, Any]) -> str:
+    tracking = commit.get("tracking") or {}
+    return str(tracking.get("message_id", "")).strip("<>")
+
+
+def record_message_id(record: dict[str, Any]) -> str:
+    message_ids = record.get("message_ids") or []
+    return str(message_ids[0]).strip("<>") if message_ids else ""
+
+
+def message_id_date(message_id: str) -> datetime | None:
+    match = re.match(r"^(20\d{6})", message_id)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def message_commits_in_revision(
+    cache: Path,
+    revision: str,
+    message_ids: list[str],
+    dates: list[datetime] | None = None,
+    log_path: Path | None = None,
+    index_root: Path | None = None,
+) -> dict[str, str]:
+    message_ids = sorted({value for value in message_ids if value})
+    if not message_ids:
+        return {}
+    dates = list(dates or [])
+    dates.extend(
+        parsed for value in message_ids if (parsed := message_id_date(value)) is not None
+    )
+    since_args: list[str] = []
+    if dates:
+        since = min(dates) - timedelta(days=7)
+        since_args.append(f"--since={since.isoformat()}")
+    revision_sha = run_git(
+        ["rev-parse", revision], cwd=cache, log_path=log_path
+    ).stdout.strip()
+    cached_index: dict[str, Any] = {}
+    cache_path: Path | None = None
+    if index_root:
+        ensure_dir(index_root)
+        cache_path = index_root / f"{revision_sha}.json"
+        cached_index = load_json(cache_path, {}) if cache_path.exists() else {}
+    cached_since_raw = cached_index.get("scanned_since")
+    cached_since: datetime | None = None
+    if cached_since_raw:
+        try:
+            cached_since = datetime.fromisoformat(
+                str(cached_since_raw).replace("Z", "+00:00")
+            )
+        except ValueError:
+            cached_since = None
+    cache_covers_request = bool(
+        cached_index.get("revision_sha") == revision_sha
+        and isinstance(cached_index.get("messages"), dict)
+        and (
+            cached_index.get("full_history") is True
+            or (dates and cached_since is not None and cached_since <= min(dates) - timedelta(days=7))
+        )
+    )
+    if cache_covers_request:
+        messages = cached_index["messages"]
+        return {
+            message_id: str(messages[message_id])
+            for message_id in message_ids
+            if message_id in messages
+        }
+    result = run_git(
+        [
+            "log",
+            "--format=%H%x00%B%x00%x00",
+            *since_args,
+            revision,
+        ],
+        cwd=cache,
+        log_path=log_path,
+    ).stdout
+    indexed_messages: dict[str, str] = {}
+    for record in result.split("\0\0"):
+        sha, separator, body = record.lstrip("\n").partition("\0")
+        if not separator:
+            continue
+        for message_id in reference_commit_message_ids(body):
+            indexed_messages.setdefault(message_id, sha.strip())
+    if cache_path:
+        atomic_write_json(
+            cache_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "revision_sha": revision_sha,
+                "scanned_since": since.isoformat() if dates else None,
+                "full_history": not dates,
+                "messages": indexed_messages,
+                "updated_at": now_utc(),
+            },
+        )
+    return {
+        message_id: indexed_messages[message_id]
+        for message_id in message_ids
+        if message_id in indexed_messages
+    }
+
+
+def tracked_message_commits_in_revision(
+    cache: Path,
+    revision: str,
+    commits: list[dict[str, Any]],
+    log_path: Path | None = None,
+    index_root: Path | None = None,
+) -> dict[str, str]:
+    dates: list[datetime] = []
+    for commit in commits:
+        raw_date = str(commit.get("author_date", ""))
+        if not raw_date:
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        dates.append(parsed.astimezone(timezone.utc))
+    return message_commits_in_revision(
+        cache,
+        revision,
+        [tracked_message_id(commit) for commit in commits],
+        dates,
+        log_path=log_path,
+        index_root=index_root,
+    )
+
+
+def revision_contains_commit(cache: Path, revision: str, sha: str) -> bool:
+    if not sha:
+        return False
+    return git(["merge-base", "--is-ancestor", sha, revision], cwd=cache).returncode == 0
+
+
+def upstream_patch_status(
+    in_mainline: bool,
+    in_previous_final: bool,
+    in_linux_next: bool,
+) -> str:
+    if in_mainline:
+        return "historical" if in_previous_final else "mainline"
+    if in_linux_next:
+        return "in_next"
+    return "carried"
+
+
+def upstream_record_id(commit: dict[str, Any]) -> str:
+    message_ids = commit.get("message_ids", [])
+    if message_ids:
+        identity = f"message-id:{str(message_ids[0]).strip('<>').casefold()}"
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    if commit.get("patch_id"):
+        return str(commit["patch_id"])
+    identity = commit.get("normalized_subject")
+    identity = identity or commit.get("subject") or commit.get("sha")
+    return hashlib.sha256(str(identity).casefold().encode("utf-8")).hexdigest()[:20]
+
+
+def upstream_status_rank(status: str) -> int:
+    return {
+        "carried": 1,
+        "in_next": 2,
+        "mainline": 3,
+        "historical": 4,
+    }.get(status, 1)
+
+
+def upstream_record_score(record: dict[str, Any]) -> tuple[int, int, int, int, str]:
+    trailers = record.get("trailers", {})
+    trailer_count = sum(len(trailers.get(name, [])) for name in REVIEW_TRAILERS)
+    branch = str(record.get("branch", ""))
+    return (
+        upstream_status_rank(str(record.get("status", "carried"))),
+        1 if branch == "candidate" else 0,
+        int(record.get("version") or 0),
+        trailer_count,
+        str(record.get("last_checked", "")),
+    )
+
+
+def merge_upstream_records(
+    old: dict[str, Any], new: dict[str, Any]
+) -> dict[str, Any]:
+    primary, secondary = (
+        (new, old)
+        if upstream_record_score(new) >= upstream_record_score(old)
+        else (old, new)
+    )
+    merged = dict(primary)
+    merged["message_ids"] = list(
+        dict.fromkeys(
+            [
+                *primary.get("message_ids", []),
+                *secondary.get("message_ids", []),
+            ]
+        )
+    )
+    merged["trailers"] = merge_review_trailers(
+        secondary.get("trailers", {}), primary.get("trailers", {})
+    )
+    merged["version"] = max(
+        int(primary.get("version") or 0), int(secondary.get("version") or 0)
+    ) or None
+    for field in ("author_name", "author_email", "subject"):
+        if not merged.get(field) and secondary.get(field):
+            merged[field] = secondary[field]
+    merged["last_checked"] = max(
+        str(primary.get("last_checked", "")), str(secondary.get("last_checked", ""))
+    )
+    commit = {
+        "patch_id": merged.get("patch_id"),
+        "message_ids": merged.get("message_ids", []),
+        "normalized_subject": normalize_patch_subject(str(merged.get("subject", ""))),
+        "subject": merged.get("subject", ""),
+        "sha": merged.get("source_sha", ""),
+    }
+    merged["id"] = upstream_record_id(commit)
+    return merged
+
+
+def dedupe_upstream_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    for record in records:
+        identity = {
+            "patch_id": record.get("patch_id"),
+            "message_ids": record.get("message_ids", []),
+            "normalized_subject": normalize_patch_subject(
+                str(record.get("subject", ""))
+            ),
+            "subject": record.get("subject", ""),
+            "sha": record.get("source_sha", ""),
+        }
+        record_id = (
+            upstream_record_id(identity)
+            if identity["message_ids"] or identity["patch_id"]
+            else str(record.get("id") or upstream_record_id(identity))
+        )
+        record = {**record, "id": record_id}
+        existing = by_id.get(record_id)
+        by_id[record_id] = (
+            merge_upstream_records(existing, record) if existing else dict(record)
+        )
+
+    by_patch_id: dict[str, dict[str, Any]] = {}
+    without_patch_id: list[dict[str, Any]] = []
+    for record in by_id.values():
+        patch_id = str(record.get("patch_id") or "")
+        if not patch_id:
+            without_patch_id.append(record)
+            continue
+        existing = by_patch_id.get(patch_id)
+        by_patch_id[patch_id] = (
+            merge_upstream_records(existing, record) if existing else dict(record)
+        )
+
+    deduped: list[dict[str, Any]] = []
+    subject_only: dict[tuple[str, int | None], dict[str, Any]] = {}
+    for record in [*by_patch_id.values(), *without_patch_id]:
+        if record.get("message_ids"):
+            deduped.append(record)
+            continue
+        subject = normalize_patch_subject(str(record.get("subject", "")))
+        version = int(record["version"]) if record.get("version") else None
+        key = (subject, version)
+        existing = subject_only.get(key)
+        subject_only[key] = (
+            merge_upstream_records(existing, record) if existing else dict(record)
+        )
+
+    return [*deduped, *subject_only.values()]
+
+
+def discover_platform_patches_in_range(
+    cache: Path,
+    revision_range: str,
+    profile: dict[str, Any],
+    status: str,
+    branch: str,
+    mail_cache_root: Path | None = None,
+    log_path: Path | None = None,
+    known_records: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    terms = relevance_terms(profile)
+    version_index = cached_patch_version_index(mail_cache_root)
+    trailer_index = cached_patch_trailer_index(mail_cache_root)
+    known_by_sha = {
+        str(record["source_sha"]): record
+        for record in known_records or []
+        if record.get("source_sha")
+    }
+    result = run_git(
+        [
+            "log",
+            "--no-merges",
+            "--reverse",
+            "--format=%H%x1f%an%x1f%ae%x1f%B%x1e",
+            revision_range,
+        ],
+        cwd=cache,
+        log_path=log_path,
+    )
+    records: list[dict[str, Any]] = []
+    for raw in result.stdout.split("\x1e"):
+        fields = raw.strip().split("\x1f", 3)
+        if len(fields) != 4:
+            continue
+        sha, author_name, author_email, body = fields
+        subject = body.splitlines()[0].strip() if body else ""
+        if not subject or not any(
+            relevance_term_matches(term, subject) for term in terms
+        ):
+            continue
+        message_ids = [
+            unquote(match.group(1)) for match in LORE_MESSAGE_RE.finditer(body)
+        ]
+        tracking = message_id_tracking(message_ids[0]) if message_ids else None
+        known = known_by_sha.get(sha, {})
+        commit = {
+            "sha": sha,
+            "subject": subject,
+            "normalized_subject": normalize_patch_subject(subject),
+            "message_ids": message_ids,
+            "patch_id": known.get("patch_id")
+            or stable_patch_id(cache, sha, log_path=log_path),
+        }
+        records.append(
+            {
+                "id": upstream_record_id(commit),
+                "patch_id": commit["patch_id"],
+                "source_sha": sha,
+                "subject": display_patch_subject(subject),
+                "author_name": author_name,
+                "author_email": author_email,
+                "branch": branch,
+                "version": resolved_patch_version(
+                    message_ids, subject, tracking, version_index
+                ),
+                "message_ids": message_ids,
+                "trailers": resolved_review_trailers(
+                    message_ids,
+                    subject,
+                    review_trailers(body),
+                    trailer_index,
+                ),
+                "status": status,
+                "last_checked": now_utc(),
+            }
+        )
+    return records
+
+
+def discover_mainline_platform_patches(
+    cache: Path,
+    cycle: dict[str, str],
+    profile: dict[str, Any],
+    mail_cache_root: Path | None = None,
+    log_path: Path | None = None,
+    known_records: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    return discover_platform_patches_in_range(
+        cache,
+        f"refs/tags/{cycle['previous_final']}..{cycle['mainline_ref']}",
+        profile,
+        "mainline",
+        "mainline",
+        mail_cache_root,
+        log_path,
+        known_records,
+    )
+
+
+def classify_upstream_patches(
+    paths: Paths,
+    cache: Path,
+    platform: str,
+    cycle: dict[str, str],
+    base: dict[str, str],
+    stacks: list[dict[str, Any]],
+    log_path: Path | None = None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    state = load_json(
+        platform_upstream_state_path(paths, platform),
+        {"schema_version": SCHEMA_VERSION, "platform": platform, "patches": []},
+    )
+    same_cycle = state.get("cycle", {}).get("rc1_tag") == cycle["rc1_tag"]
+    previous_records = {
+        str(item["id"]): dict(item)
+        for item in state.get("patches", [])
+        if item.get("id")
+        and (same_cycle or item.get("status") in {"in_next", "carried"})
+    }
+    current_shas = {
+        str(commit.get("sha"))
+        for stack in stacks
+        for commit in stack.get("commits", [])
+        if commit.get("sha")
+    }
+
+    previous_to_check: list[dict[str, Any]] = []
+    for record in previous_records.values():
+        if not record.get("author_name") or not record.get("author_email"):
+            sha = str(record.get("source_sha", ""))
+            if sha:
+                try:
+                    identity = run_git(
+                        ["show", "-s", "--format=%an%x00%ae", sha],
+                        cwd=cache,
+                        log_path=log_path,
+                    ).stdout.rstrip("\n").split("\x00", 1)
+                except AgentError:
+                    identity = []
+                if len(identity) == 2:
+                    record["author_name"], record["author_email"] = identity
+        if record.get("branch") == "mainline":
+            continue
+        sha = str(record.get("source_sha", ""))
+        if not sha or sha in current_shas:
+            continue
+        previous_to_check.append(record)
+
+    previous_message_commits = message_commits_in_revision(
+        cache,
+        f"refs/tags/{base['tag']}",
+        [record_message_id(record) for record in previous_to_check],
+        log_path=log_path,
+        index_root=paths.cache / "upstream" / "message-ids",
+    )
+    upstream_sha_statuses: dict[str, str] = {}
+    for upstream_sha in set(previous_message_commits.values()):
+        if revision_contains_commit(
+            cache, f"refs/tags/{cycle['previous_final']}", upstream_sha
+        ):
+            upstream_sha_statuses[upstream_sha] = "historical"
+        elif revision_contains_commit(cache, cycle["mainline_ref"], upstream_sha):
+            upstream_sha_statuses[upstream_sha] = "mainline"
+        else:
+            upstream_sha_statuses[upstream_sha] = "in_next"
+
+    for record in previous_to_check:
+        message_id = record_message_id(record)
+        if message_id:
+            upstream_sha = previous_message_commits.get(message_id, "")
+            record["status"] = upstream_sha_statuses.get(upstream_sha, "carried")
+            record["last_checked"] = now_utc()
+            continue
+        sha = str(record["source_sha"])
+        in_mainline = single_commit_upstreamed(
+            cache, cycle["mainline_ref"], sha, log_path=log_path
+        )
+        in_previous = single_commit_upstreamed(
+            cache, f"refs/tags/{cycle['previous_final']}", sha, log_path=log_path
+        )
+        in_next = single_commit_upstreamed(
+            cache, f"refs/tags/{base['tag']}", sha, log_path=log_path
+        )
+        if None not in {in_mainline, in_previous, in_next}:
+            record["status"] = upstream_patch_status(
+                bool(in_mainline), bool(in_previous), bool(in_next)
+            )
+            record["last_checked"] = now_utc()
+
+    for stack in stacks:
+        mainline_statuses = cherry_status(
+            cache,
+            cycle["mainline_ref"],
+            stack["reference_ref"],
+            stack["base"]["sha"],
+            log_path=log_path,
+        )
+        previous_statuses = cherry_status(
+            cache,
+            f"refs/tags/{cycle['previous_final']}",
+            stack["reference_ref"],
+            stack["base"]["sha"],
+            log_path=log_path,
+        )
+        next_statuses = stack["statuses"]
+        next_message_commits = tracked_message_commits_in_revision(
+            cache,
+            f"refs/tags/{base['tag']}",
+            stack["commits"],
+            log_path=log_path,
+            index_root=paths.cache / "upstream" / "message-ids",
+        )
+        message_upstream_statuses: dict[str, str] = {}
+        for message_id, upstream_sha in next_message_commits.items():
+            if revision_contains_commit(
+                cache, f"refs/tags/{cycle['previous_final']}", upstream_sha
+            ):
+                message_upstream_statuses[message_id] = "historical"
+            elif revision_contains_commit(cache, cycle["mainline_ref"], upstream_sha):
+                message_upstream_statuses[message_id] = "mainline"
+            else:
+                message_upstream_statuses[message_id] = "in_next"
+        stack["upstream_statuses"] = {}
+        for commit in stack["commits"]:
+            sha = commit["sha"]
+            message_id = tracked_message_id(commit)
+            status = message_upstream_statuses.get(message_id) or upstream_patch_status(
+                mainline_statuses.get(sha) == "upstreamed",
+                previous_statuses.get(sha) == "upstreamed",
+                next_statuses.get(sha) == "upstreamed",
+            )
+            stack["upstream_statuses"][sha] = status
+            if status in {"mainline", "historical", "in_next"}:
+                stack["statuses"][sha] = "upstreamed"
+            tracking = commit.get("tracking") or {}
+            record = {
+                "id": upstream_record_id(commit),
+                "patch_id": commit.get("patch_id"),
+                "source_sha": sha,
+                "subject": display_patch_subject(str(commit.get("subject", sha))),
+                "author_name": commit.get("author_name", ""),
+                "author_email": commit.get("author_email", ""),
+                "branch": stack.get("branch", ""),
+                "version": tracking.get("version"),
+                "message_ids": commit.get("message_ids", []),
+                "trailers": commit.get("trailers", {}),
+                "status": status,
+                "last_checked": now_utc(),
+            }
+            previous_records = {
+                key: item
+                for key, item in previous_records.items()
+                if item.get("source_sha") != sha or key == record["id"]
+            }
+            previous_records[record["id"]] = record
+
+    if profile:
+        known_records = list(previous_records.values())
+        discovered = [
+            *discover_platform_patches_in_range(
+                cache,
+                f"{cycle['mainline_ref']}..refs/tags/{base['tag']}",
+                profile,
+                "in_next",
+                "linux-next",
+                paths.cache / "mail",
+                log_path=log_path,
+                known_records=known_records,
+            ),
+            *discover_mainline_platform_patches(
+                cache,
+                cycle,
+                profile,
+                paths.cache / "mail",
+                log_path=log_path,
+                known_records=known_records,
+            ),
+        ]
+        for record in discovered:
+            existing = previous_records.get(record["id"], {})
+            record["version"] = record.get("version") or existing.get("version")
+            record["message_ids"] = list(
+                dict.fromkeys(
+                    [
+                        *record.get("message_ids", []),
+                        *existing.get("message_ids", []),
+                    ]
+                )
+            )
+            record["trailers"] = merge_review_trailers(
+                existing.get("trailers", {}), record.get("trailers", {})
+            )
+            previous_records[record["id"]] = record
+
+    patches = sorted(
+        dedupe_upstream_records(list(previous_records.values())),
+        key=lambda item: (str(item.get("status")), str(item.get("subject"))),
+    )
+    counts = {
+        status: sum(1 for item in patches if item.get("status") == status)
+        for status in ("mainline", "in_next", "carried", "historical")
+    }
+    reviewed = {
+        trailer: sum(
+            1
+            for item in patches
+            if item.get("status") != "historical"
+            and item.get("trailers", {}).get(trailer)
+        )
+        for trailer in REVIEW_TRAILERS
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "platform": platform,
+        "updated_at": now_utc(),
+        "cycle": cycle,
+        "linux_next": base,
+        "counts": counts,
+        "reviewed": reviewed,
+        "patches": patches,
+    }
+
+
+def refresh_upstream_from_candidate(
+    upstream: dict[str, Any],
+    worktree: Path,
+    base_sha: str,
+    excluded_shas: set[str],
+    mail_cache_root: Path | None = None,
+    log_path: Path | None = None,
+) -> None:
+    version_index = cached_patch_version_index(mail_cache_root)
+    trailer_index = cached_patch_trailer_index(mail_cache_root)
+    records = {
+        str(item["id"]): dict(item)
+        for item in upstream.get("patches", [])
+        if item.get("id") and item.get("source_sha") not in excluded_shas
+    }
+    result = run_git(
+        [
+            "log",
+            "--reverse",
+            "--format=%H%x1f%an%x1f%ae%x1f%B%x1e",
+            f"{base_sha}..HEAD",
+        ],
+        cwd=worktree,
+        log_path=log_path,
+    )
+    current_candidate_ids: set[str] = set()
+    for raw in result.stdout.split("\x1e"):
+        fields = raw.strip().split("\x1f", 3)
+        if len(fields) != 4:
+            continue
+        sha, author_name, author_email, body = fields
+        if not sha or not body:
+            continue
+        subject = body.splitlines()[0].strip()
+        message_ids = [
+            unquote(match.group(1)) for match in LORE_MESSAGE_RE.finditer(body)
+        ]
+        for line in body.splitlines():
+            if line.casefold().startswith("message-id:"):
+                message_id = message_id_from_text(line.split(":", 1)[1].strip())
+                if message_id and message_id not in message_ids:
+                    message_ids.append(message_id)
+        tracking = message_id_tracking(message_ids[0]) if message_ids else None
+        commit = {
+            "sha": sha,
+            "subject": subject,
+            "normalized_subject": normalize_patch_subject(subject),
+            "message_ids": message_ids,
+            "patch_id": stable_patch_id(worktree, sha, log_path=log_path),
+        }
+        record = {
+            "id": upstream_record_id(commit),
+            "patch_id": commit.get("patch_id"),
+            "source_sha": sha,
+            "subject": display_patch_subject(subject),
+            "author_name": author_name,
+            "author_email": author_email,
+            "branch": "candidate",
+            "version": resolved_patch_version(
+                message_ids, subject, tracking, version_index
+            ),
+            "message_ids": message_ids,
+            "trailers": resolved_review_trailers(
+                message_ids,
+                subject,
+                review_trailers(body),
+                trailer_index,
+            ),
+            "status": "carried",
+            "last_checked": now_utc(),
+        }
+        records[record["id"]] = record
+        current_candidate_ids.add(record["id"])
+
+    records = {
+        record_id: record
+        for record_id, record in records.items()
+        if not (
+            record.get("branch") == "candidate"
+            and record.get("status") == "carried"
+            and record_id not in current_candidate_ids
+        )
+    }
+
+    patches = sorted(
+        dedupe_upstream_records(list(records.values())),
+        key=lambda item: (str(item.get("status")), str(item.get("subject"))),
+    )
+    upstream["patches"] = patches
+    upstream["counts"] = {
+        status: sum(1 for item in patches if item.get("status") == status)
+        for status in ("mainline", "in_next", "carried", "historical")
+    }
+    upstream["reviewed"] = {
+        trailer: sum(
+            1
+            for item in patches
+            if item.get("status") != "historical"
+            and item.get("trailers", {}).get(trailer)
+        )
+        for trailer in REVIEW_TRAILERS
+    }
+    upstream["updated_at"] = now_utc()
+
+
+def persist_upstream_state(paths: Paths, analysis: dict[str, Any]) -> None:
+    upstream = analysis.get("upstream")
+    if not upstream or analysis.get("verdict") not in {"SYNCED", "UPDATED", "CONFLICT"}:
+        return
+    atomic_write_json(
+        platform_upstream_state_path(paths, str(upstream["platform"])), upstream
+    )
+
+
+def mail_apply_check_key(base_sha: str, mbox_path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(f"v{MAIL_APPLY_CACHE_VERSION}".encode("ascii"))
+    digest.update(b"\0")
+    digest.update(base_sha.encode("ascii"))
+    digest.update(b"\0")
+    with mbox_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_mail_plans_against_linux_next(
+    worktree: Path,
+    base_sha: str,
+    plans: list[dict[str, Any]],
+    cache_root: Path,
+    log_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    ensure_dir(cache_root)
+    try:
+        for plan in plans:
+            mbox_value = plan.get("mbox")
+            if not mbox_value:
+                continue
+            mbox_path = Path(str(mbox_value))
+            key = mail_apply_check_key(base_sha, mbox_path)
+            cache_path = cache_root / f"{key}.json"
+            cached = load_json(cache_path, {}) if cache_path.exists() else {}
+            if cached.get("base_sha") == base_sha and cached.get("status") in {
+                "clean",
+                "conflict",
+            }:
+                result = {
+                    **cached,
+                    "mbox": str(mbox_path),
+                    "cache_hit": True,
+                }
+            else:
+                run_git(["reset", "--hard", base_sha], cwd=worktree, log_path=log_path)
+                applied = git(
+                    [
+                        "-c",
+                        "rerere.enabled=false",
+                        "-c",
+                        "user.name=linux-next-agent",
+                        "-c",
+                        "user.email=linux-next-agent@localhost",
+                        "am",
+                        "--3way",
+                        str(mbox_path),
+                    ],
+                    cwd=worktree,
+                )
+                if applied.returncode == 0:
+                    status = "clean"
+                    error = ""
+                    patch_subject = ""
+                    message_id = ""
+                    conflict_files: list[str] = []
+                else:
+                    status = "conflict"
+                    error = "\n".join(
+                        value.strip()
+                        for value in (applied.stdout, applied.stderr)
+                        if value.strip()
+                    )
+                    current_patch = git(
+                        ["am", "--show-current-patch=raw"], cwd=worktree
+                    ).stdout
+                    message = email.message_from_string(current_patch)
+                    patch_subject = str(message.get("Subject", ""))
+                    message_id = str(message.get("Message-ID", "")).strip("<>")
+                    conflict_files = run_git(
+                        ["diff", "--name-only", "--diff-filter=U"],
+                        cwd=worktree,
+                        log_path=log_path,
+                    ).stdout.splitlines()
+                    if not conflict_files:
+                        conflict_files = current_failed_patch_paths(
+                            worktree, "am", log_path=log_path
+                        )
+                    git(["am", "--abort"], cwd=worktree)
+                result = {
+                    "base_sha": base_sha,
+                    "checked_at": now_utc(),
+                    "mbox": str(mbox_path),
+                    "status": status,
+                    "error": error,
+                    "patch_subject": patch_subject,
+                    "message_id": message_id,
+                    "files": conflict_files,
+                    "cache_hit": False,
+                }
+                atomic_write_json(cache_path, result)
+            plan["linux_next_apply"] = result
+            checks.append(
+                {
+                    "id": plan.get("id") or plan.get("thread_id"),
+                    "subject": plan.get("title") or plan.get("subject"),
+                    **result,
+                }
+            )
+    finally:
+        git(["am", "--abort"], cwd=worktree)
+        run_git(["reset", "--hard", base_sha], cwd=worktree, log_path=log_path)
+    return checks
+
+
 def replay_reference_stack(
     worktree: Path,
     stack: dict[str, Any],
@@ -1812,6 +3789,7 @@ def replay_reference_stack(
     upgrades: list[dict[str, Any]] | None = None,
     new_series: list[dict[str, Any]] | None = None,
     log_path: Path | None = None,
+    resolver: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     applied: list[dict[str, str]] = []
     upstreamed: list[dict[str, str]] = []
@@ -1819,9 +3797,13 @@ def replay_reference_stack(
     replaced: list[dict[str, Any]] = []
     new_series_results: list[dict[str, Any]] = []
     resolved_conflicts: list[dict[str, Any]] = []
+    history_base = str(stack.get("base", {}).get("sha", "")) or None
     upgrade_by_commit: dict[str, dict[str, Any]] = {}
     for upgrade in upgrades or []:
-        if upgrade.get("status") != "upgrade" or upgrade.get("branch") != stack.get("branch"):
+        if (
+            upgrade.get("status") not in {"mail", "upgrade"}
+            or upgrade.get("branch") != stack.get("branch")
+        ):
             continue
         for sha in upgrade["old_commits"]:
             upgrade_by_commit[sha] = upgrade
@@ -1836,7 +3818,11 @@ def replay_reference_stack(
     for commit_index, commit in enumerate(stack["commits"]):
         if new_series and commit_index == insertion_index:
             new_series_results = apply_new_series_plans(
-                worktree, new_series, log_path=log_path
+                worktree,
+                new_series,
+                log_path=log_path,
+                history_base=history_base,
+                resolver=resolver,
             )
             failed_new = next(
                 (item for item in new_series_results if item["status"] != "complete"),
@@ -1865,6 +3851,11 @@ def replay_reference_stack(
                 worktree,
                 Path(upgrade["mbox"]),
                 log_path=log_path,
+                history_base=history_base,
+                needs_resend=(
+                    upgrade.get("linux_next_apply", {}).get("status") == "conflict"
+                ),
+                resolver=resolver,
             )
             replacement["upgrade_id"] = upgrade["id"]
             replacement["old_commits"] = upgrade["old_commits"]
@@ -1885,6 +3876,9 @@ def replay_reference_stack(
             continue
         if status != "apply":
             raise AgentError(f"git cherry returned no status for {commit['sha']}")
+        before_sha = run_git(
+            ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
+        ).stdout.strip()
         try:
             run_git(["cherry-pick", commit["sha"]], cwd=worktree, log_path=log_path)
         except AgentError as exc:
@@ -1902,19 +3896,78 @@ def replay_reference_stack(
                         log_path=log_path,
                     )
                 except AgentError:
-                    pass
+                    conflict_files = current_failed_patch_paths(
+                        worktree, "cherry-pick", log_path=log_path
+                    )
                 else:
                     candidate_sha = run_git(
                         ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
                     ).stdout.strip()
-                    applied.append({**commit, "candidate_sha": candidate_sha})
+                    already_applied = candidate_sha == before_sha
+                    if already_applied:
+                        upstreamed.append(commit)
+                    else:
+                        applied.append({**commit, "candidate_sha": candidate_sha})
                     resolved_conflicts.append(
                         {
                             "subject": commit["subject"],
                             "source_sha": commit["sha"],
                             "candidate_sha": candidate_sha,
                             "files": detected_conflict_files,
-                            "resolution": "git-rerere",
+                            "resolution": (
+                                "git-rerere-already-applied"
+                                if already_applied
+                                else "git-rerere"
+                            ),
+                            "source": "reference",
+                            "needs_resend": False,
+                            "resolved": True,
+                        }
+                    )
+                    continue
+            ai_resolution = resolve_conflict_with_external(
+                worktree,
+                commit["subject"],
+                conflict_files,
+                "cherry-pick",
+                log_path=log_path,
+                resolver=resolver,
+            )
+            if ai_resolution["status"] == "resolved":
+                try:
+                    if ai_resolution.get("empty"):
+                        run_git(
+                            ["cherry-pick", "--skip"],
+                            cwd=worktree,
+                            log_path=log_path,
+                        )
+                    else:
+                        run_git(
+                            ["-c", "core.editor=true", "cherry-pick", "--continue"],
+                            cwd=worktree,
+                            log_path=log_path,
+                        )
+                except AgentError as continue_error:
+                    ai_resolution["status"] = "failed"
+                    ai_resolution["error"] = str(continue_error)
+                else:
+                    candidate_sha = run_git(
+                        ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
+                    ).stdout.strip()
+                    if ai_resolution.get("empty"):
+                        upstreamed.append(commit)
+                    else:
+                        applied.append({**commit, "candidate_sha": candidate_sha})
+                    resolved_conflicts.append(
+                        {
+                            "subject": commit["subject"],
+                            "source_sha": commit["sha"],
+                            "candidate_sha": candidate_sha,
+                            "files": conflict_files,
+                            "source": "reference",
+                            "needs_resend": False,
+                            "resolved": True,
+                            **ai_resolution,
                         }
                     )
                     continue
@@ -1927,9 +3980,13 @@ def replay_reference_stack(
                 "new_series": new_series_results,
                 "resolved_conflicts": resolved_conflicts,
                 "conflict": {
+                    "type": "reference-commit",
+                    "source": "reference",
+                    "needs_resend": False,
                     "commit": commit,
                     "files": conflict_files,
                     "error": str(exc),
+                    "ai_resolution": ai_resolution,
                 },
             }
         candidate_sha = run_git(
@@ -1938,7 +3995,11 @@ def replay_reference_stack(
         applied.append({**commit, "candidate_sha": candidate_sha})
     if new_series and insertion_index == len(stack["commits"]):
         new_series_results = apply_new_series_plans(
-            worktree, new_series, log_path=log_path
+            worktree,
+            new_series,
+            log_path=log_path,
+            history_base=history_base,
+            resolver=resolver,
         )
         failed_new = next(
             (item for item in new_series_results if item["status"] != "complete"),
@@ -1971,6 +4032,9 @@ def apply_prepared_series(
     worktree: Path,
     mbox_path: Path,
     log_path: Path | None = None,
+    history_base: str | None = None,
+    needs_resend: bool = True,
+    resolver: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     try:
         box = mailbox.mbox(mbox_path, create=False)
@@ -1983,6 +4047,18 @@ def apply_prepared_series(
     apply_dir = worktree.parent / "artifacts" / "apply"
     ensure_dir(apply_dir)
     for index, message in enumerate(messages, start=1):
+        before_sha = run_git(
+            ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
+        ).stdout.strip()
+        skip_current = False
+        message_id = str(message.get("Message-ID", "")).strip("<>")
+        if message_id_exists_in_history(
+            worktree,
+            message_id,
+            log_path=log_path,
+            base_revision=history_base,
+        ):
+            continue
         message_path = apply_dir / f"{mbox_path.stem}-{index:04d}.mbx"
         message_path.write_bytes(message.as_bytes(unixfrom=True))
         try:
@@ -2002,31 +4078,98 @@ def apply_prepared_series(
                         log_path=log_path,
                     )
                 except AgentError:
-                    pass
+                    conflict_files = current_failed_patch_paths(
+                        worktree, "am", log_path=log_path
+                    )
                 else:
+                    candidate_sha = run_git(
+                        ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
+                    ).stdout.strip()
+                    already_applied = candidate_sha == before_sha
                     conflict_files = []
                     resolved_conflicts.append(
                         {
                             "subject": str(message.get("Subject", "")),
+                            "message_id": message_id,
                             "files": detected_conflict_files,
-                            "resolution": "git-rerere",
+                            "resolution": (
+                                "git-rerere-already-applied"
+                                if already_applied
+                                else "git-rerere"
+                            ),
+                            "source": "mail",
+                            "needs_resend": needs_resend,
+                            "resolved": True,
                         }
                     )
                     exc = None
+                    skip_current = already_applied
+            ai_resolution: dict[str, Any] | None = None
+            if exc is not None:
+                ai_resolution = resolve_conflict_with_external(
+                    worktree,
+                    str(message.get("Subject", "")),
+                    conflict_files,
+                    "am",
+                    log_path=log_path,
+                    resolver=resolver,
+                )
+                if ai_resolution["status"] == "resolved":
+                    try:
+                        if ai_resolution.get("empty"):
+                            run_git(
+                                ["am", "--skip"],
+                                cwd=worktree,
+                                log_path=log_path,
+                            )
+                            skip_current = True
+                        else:
+                            run_git(
+                                ["-c", "core.editor=true", "am", "--continue"],
+                                cwd=worktree,
+                                log_path=log_path,
+                            )
+                    except AgentError as continue_error:
+                        ai_resolution["status"] = "failed"
+                        ai_resolution["error"] = str(continue_error)
+                    else:
+                        resolved_conflicts.append(
+                            {
+                                "subject": str(message.get("Subject", "")),
+                                "message_id": message_id,
+                                "files": conflict_files,
+                                "source": "mail",
+                                "needs_resend": needs_resend,
+                                "resolved": True,
+                                **ai_resolution,
+                            }
+                        )
+                        exc = None
             if exc is not None:
                 return {
                     "status": "conflict",
                     "applied": applied,
                     "resolved_conflicts": resolved_conflicts,
                     "conflict": {
-                        "type": "tracked-revision-upgrade",
+                        "type": "mail-series",
+                        "source": "mail",
+                        "needs_resend": needs_resend,
                         "mbox": str(mbox_path),
                         "message_index": index,
+                        "message_id": message_id,
                         "subject": str(message.get("Subject", "")),
                         "files": conflict_files,
                         "error": str(exc),
+                        "ai_resolution": ai_resolution,
                     },
                 }
+            if skip_current:
+                continue
+        after_apply_sha = run_git(
+            ["rev-parse", "HEAD"], cwd=worktree, log_path=log_path
+        ).stdout.strip()
+        if after_apply_sha == before_sha:
+            continue
         commit_body = run_git(
             ["log", "-1", "--format=%B"], cwd=worktree, log_path=log_path
         ).stdout.rstrip()
@@ -2057,6 +4200,8 @@ def apply_new_series_plans(
     worktree: Path,
     plans: list[dict[str, Any]],
     log_path: Path | None = None,
+    history_base: str | None = None,
+    resolver: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for plan in plans:
@@ -2066,6 +4211,11 @@ def apply_new_series_plans(
             worktree,
             Path(plan["mbox"]),
             log_path=log_path,
+            history_base=history_base,
+            needs_resend=(
+                plan.get("linux_next_apply", {}).get("status") == "conflict"
+            ),
+            resolver=resolver,
         )
         applied["thread_id"] = plan["thread_id"]
         applied["message_id"] = plan["message_id"]
@@ -2174,15 +4324,41 @@ def latest_next_tag(tags: list[str], pattern: str = "next-*") -> str | None:
     return matching[-1] if matching else None
 
 
-def collect_doctor_checks(paths: Paths, profile: dict[str, Any]) -> list[Check]:
+def collect_doctor_checks(
+    paths: Paths, profile: dict[str, Any], resolver: dict[str, Any] | None
+) -> list[Check]:
     checks: list[Check] = []
 
     checks.append(Check("profile", "PASS", f"loaded platform {profile['platform']}"))
 
-    for tool in ["git", "b4", "make"]:
+    for tool in ["git", "b4"]:
         status = "PASS" if command_exists(tool) else "FAIL"
         detail = shutil.which(tool) or "not found in PATH"
         checks.append(Check(f"tool:{tool}", status, detail))
+    checks.append(
+        Check(
+            "tool:make",
+            "PASS" if command_exists("make") else "WARN",
+            shutil.which("make") or "not found; current update command does not build",
+        )
+    )
+    if resolver:
+        executable = resolver["command"][0]
+        checks.append(
+            Check(
+                "tool:ai",
+                "PASS",
+                f"{resolver['provider']}: {executable}",
+            )
+        )
+    else:
+        checks.append(
+            Check(
+                "tool:ai",
+                "WARN",
+                "codex and claude not found; unresolved conflicts require manual resolution",
+            )
+        )
 
     cross_compile = profile.get("build", {}).get("cross_compile", "")
     compiler = f"{cross_compile}gcc" if cross_compile else "gcc"
@@ -2216,6 +4392,8 @@ def collect_doctor_checks(paths: Paths, profile: dict[str, Any]) -> list[Check]:
             base_url or "missing linux-next URL",
         )
     )
+    mainline_url = resolve_url(profile.get("mainline", {})) or DEFAULT_MAINLINE_URL
+    checks.append(Check("remote:mainline", "PASS", mainline_url))
 
     reference = profile.get("reference", {})
     reference_url = resolve_url(reference)
@@ -2323,6 +4501,7 @@ def execute_fetch_update(
     rid: str,
     run_path: Path,
     stamp: str,
+    resolver: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cache = paths.cache / "kernel.git"
     log_path = run_path / "logs" / "git.log"
@@ -2349,6 +4528,14 @@ def execute_fetch_update(
         "complete",
         f"{base['tag']} @ {base['sha']}",
     )
+
+    try:
+        release_cycle = fetch_mainline_cycle(
+            cache, profile.get("mainline", {}), log_path=log_path
+        )
+    except AgentError as exc:
+        update_stage(analysis, "detect-upstreamed-patches", "failed", str(exc))
+        raise
 
     final_rid, final_run_path = unique_run_path(
         paths.workspace,
@@ -2425,7 +4612,9 @@ def execute_fetch_update(
         stack["statuses"] = statuses
         stacks.append(stack)
     analysis["reference_stacks"] = stacks
-    tracked_series = enrich_reference_tracking(cache, stacks, log_path=log_path)
+    tracked_series = enrich_reference_tracking(
+        cache, stacks, paths.cache / "mail", log_path=log_path
+    )
     drop_message_ids = load_drop_message_ids()
     dropped_patches, tracked_series = apply_drop_message_ids(
         stacks, tracked_series, drop_message_ids
@@ -2446,19 +4635,44 @@ def execute_fetch_update(
             "complete",
             f"identified {total_commits} classified commits across {len(stacks)} branch(es)",
         )
-        upstreamed_count = sum(
-            sum(1 for status in stack["statuses"].values() if status == "upstreamed")
-            for stack in stacks
+        upstream = classify_upstream_patches(
+            paths,
+            cache,
+            profile["platform"],
+            release_cycle,
+            base,
+            stacks,
+            log_path=log_path,
+            profile=profile,
+        )
+        analysis["upstream"] = upstream
+        update_stage(
+            analysis,
+            "detect-upstreamed-patches",
+            "complete",
+            f"release {release_cycle['release']}: "
+            f"mainline {upstream['counts']['mainline']}; "
+            f"linux-next {upstream['counts']['in_next']}; "
+            f"carried {upstream['counts']['carried']}",
+        )
+    else:
+        update_stage(analysis, "analyze-reference-stack", "skipped", "no reference stack")
+        analysis["upstream"] = classify_upstream_patches(
+            paths,
+            cache,
+            profile["platform"],
+            release_cycle,
+            base,
+            [],
+            log_path=log_path,
+            profile=profile,
         )
         update_stage(
             analysis,
             "detect-upstreamed-patches",
             "complete",
-            f"stable patch-id matched {upstreamed_count} reference commits in {base['tag']}",
+            f"release {release_cycle['release']}: retained cycle history",
         )
-    else:
-        update_stage(analysis, "analyze-reference-stack", "skipped", "no reference stack")
-        update_stage(analysis, "detect-upstreamed-patches", "skipped", "no reference stack")
 
     mailing_lists = profile.get("mailing_lists", [])
     if mailing_lists:
@@ -2485,6 +4699,12 @@ def execute_fetch_update(
                 revision_upgrades,
                 run_path,
                 paths.cache,
+            )
+            new_mail_series = classify_new_series_against_base(
+                cache,
+                f"refs/tags/{base['tag']}",
+                new_mail_series,
+                log_path=log_path,
             )
             if not references and reference_config.get("optional"):
                 planned_other = [
@@ -2549,7 +4769,17 @@ def execute_fetch_update(
             )
         except AgentError as exc:
             analysis["lore"] = {"error": str(exc), "lists": []}
-            analysis["revision_upgrades"] = []
+            try:
+                analysis["revision_upgrades"] = plan_tracked_revision_upgrades(
+                    tracked_series,
+                    stacks,
+                    analysis["lore"],
+                    run_path,
+                    paths.cache,
+                )
+            except AgentError as planning_error:
+                analysis["revision_upgrades"] = []
+                analysis["tracked_mail_error"] = str(planning_error)
             analysis["new_mail_series"] = []
             update_stage(
                 analysis,
@@ -2577,6 +4807,11 @@ def execute_fetch_update(
     except AgentError as exc:
         update_stage(analysis, "rebuild-candidate-stack", "failed", str(exc))
         raise
+    install_candidate_reference_refs(
+        run_path / "kernel",
+        references,
+        log_path=log_path,
+    )
     analysis["sync"] = {
         "cache": str(cache),
         "base": base,
@@ -2584,6 +4819,23 @@ def execute_fetch_update(
         "candidate": candidate,
         "git_log": str(log_path),
     }
+
+    mail_plans_to_check = [
+        item
+        for item in analysis.get("revision_upgrades", [])
+        if item.get("status") in {"mail", "upgrade"} and item.get("mbox")
+    ] + [
+        item
+        for item in analysis.get("new_mail_series", [])
+        if item.get("status") == "new" and item.get("mbox")
+    ]
+    analysis["mail_apply_checks"] = check_mail_plans_against_linux_next(
+        run_path / "kernel",
+        base["sha"],
+        mail_plans_to_check,
+        paths.cache / "mail" / "apply-checks",
+        log_path=log_path,
+    )
 
     replay_results: list[dict[str, Any]] = []
     new_series_to_apply = [
@@ -2599,6 +4851,7 @@ def execute_fetch_update(
                 new_series_to_apply if stack_index == len(stacks) - 1 else None
             ),
             log_path=log_path,
+            resolver=resolver,
         )
         replay["branch"] = stack["branch"]
         replay["stack_base"] = stack["base"]
@@ -2608,6 +4861,13 @@ def execute_fetch_update(
             analysis["sync"]["candidate"]["sha"] = run_git(
                 ["rev-parse", "HEAD"], cwd=run_path / "kernel", log_path=log_path
             ).stdout.strip()
+            finalize_candidate_repository(
+                cache,
+                run_path / "kernel",
+                candidate["branch"],
+                base["sha"],
+                log_path=log_path,
+            )
             conflict = replay["conflict"]
             if conflict.get("commit"):
                 conflict_detail = (
@@ -2632,6 +4892,7 @@ def execute_fetch_update(
             run_path / "kernel",
             new_series_to_apply,
             log_path=log_path,
+            resolver=resolver,
         )
         replay = {
             "branch": None,
@@ -2658,6 +4919,13 @@ def execute_fetch_update(
             analysis["sync"]["candidate"]["sha"] = run_git(
                 ["rev-parse", "HEAD"], cwd=run_path / "kernel", log_path=log_path
             ).stdout.strip()
+            finalize_candidate_repository(
+                cache,
+                run_path / "kernel",
+                candidate["branch"],
+                base["sha"],
+                log_path=log_path,
+            )
             update_stage(
                 analysis,
                 "rebuild-candidate-stack",
@@ -2672,6 +4940,13 @@ def execute_fetch_update(
         ["rev-parse", "HEAD"], cwd=run_path / "kernel", log_path=log_path
     ).stdout.strip()
     analysis["sync"]["candidate"]["sha"] = candidate_sha
+    finalize_candidate_repository(
+        cache,
+        run_path / "kernel",
+        candidate["branch"],
+        base["sha"],
+        log_path=log_path,
+    )
     applied_count = sum(len(result["applied"]) for result in replay_results)
     upstreamed_count = sum(len(result["upstreamed"]) for result in replay_results)
     dropped_count = sum(len(result.get("dropped", [])) for result in replay_results)
@@ -2693,6 +4968,41 @@ def execute_fetch_update(
         for item in result.get("new_series", [])
         if item["status"] == "complete"
     )
+    excluded_upstream_shas = {
+        str(commit["sha"])
+        for item in analysis.get("dropped_patches", [])
+        for commit in item.get("commits", [])
+    }
+    excluded_upstream_shas.update(
+        str(sha)
+        for item in analysis.get("revision_upgrades", [])
+        if item.get("status") == "upgrade"
+        for sha in item.get("old_commits", [])
+    )
+    excluded_upstream_shas.update(
+        str(commit["sha"])
+        for result in replay_results
+        for commit in result.get("applied", [])
+        if commit.get("sha")
+    )
+    refresh_upstream_from_candidate(
+        analysis["upstream"],
+        run_path / "kernel",
+        base["sha"],
+        excluded_upstream_shas,
+        paths.cache / "mail",
+        log_path=log_path,
+    )
+    upstream_counts = analysis["upstream"]["counts"]
+    update_stage(
+        analysis,
+        "detect-upstreamed-patches",
+        "complete",
+        f"release {release_cycle['release']}: "
+        f"mainline {upstream_counts['mainline']}; "
+        f"linux-next {upstream_counts['in_next']}; "
+        f"carried {upstream_counts['carried']}",
+    )
     update_stage(
         analysis,
         "rebuild-candidate-stack",
@@ -2704,6 +5014,136 @@ def execute_fetch_update(
     )
     analysis["verdict"] = "UPDATED" if stacks or new_patch_count else "SYNCED"
     return analysis["sync"]
+
+
+def resolved_conflicts_from_replay(
+    replay_results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    resolved = [
+        conflict
+        for result in replay_results
+        for conflict in result.get("resolved_conflicts", [])
+    ]
+    resolved.extend(
+        conflict
+        for result in replay_results
+        for replacement in result.get("replaced", [])
+        for conflict in replacement.get("resolved_conflicts", [])
+    )
+    resolved.extend(
+        conflict
+        for result in replay_results
+        for series in result.get("new_series", [])
+        for conflict in series.get("resolved_conflicts", [])
+    )
+    return resolved
+
+
+def mail_apply_conflicts(analysis: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "linux-next-mail-preflight",
+            "source": "mail",
+            "needs_resend": True,
+            "resolved": False,
+            "subject": check.get("patch_subject") or check.get("subject"),
+            "message_id": check.get("message_id", ""),
+            "files": check.get("files", []),
+            "error": check.get("error", ""),
+            "mbox": check.get("mbox", ""),
+        }
+        for check in analysis.get("mail_apply_checks", [])
+        if check.get("status") == "conflict"
+    ]
+
+
+def conflict_identity(conflict: dict[str, Any]) -> tuple[str, str]:
+    message_id = str(conflict.get("message_id", "")).strip().strip("<>")
+    if message_id:
+        return ("message-id", message_id.casefold())
+    commit = conflict.get("commit") or {}
+    subject = str(conflict.get("subject") or commit.get("subject") or "")
+    if subject:
+        return ("subject", display_patch_subject(subject))
+    if commit.get("sha"):
+        return ("commit", str(commit["sha"]))
+    return ("files", "\0".join(sorted(str(path) for path in conflict.get("files", []))))
+
+
+def dedupe_conflicts(conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for conflict in conflicts:
+        identity = conflict_identity(conflict)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        deduped.append(conflict)
+    return deduped
+
+
+def filter_upstreamed_mail_conflicts(
+    conflicts: list[dict[str, Any]], upstream: dict[str, Any]
+) -> list[dict[str, Any]]:
+    upstreamed_statuses = {"mainline", "in_next", "historical"}
+    upstreamed = [
+        item
+        for item in dedupe_upstream_records(list(upstream.get("patches", [])))
+        if item.get("status") in upstreamed_statuses
+    ]
+    message_ids = {
+        str(message_id).strip().strip("<>").casefold()
+        for item in upstreamed
+        for message_id in item.get("message_ids", [])
+        if message_id
+    }
+    subjects = {
+        normalize_patch_subject(str(item.get("subject", "")))
+        for item in upstreamed
+        if item.get("subject")
+    }
+
+    filtered: list[dict[str, Any]] = []
+    for conflict in conflicts:
+        message_id = str(conflict.get("message_id", "")).strip().strip("<>")
+        if message_id:
+            if message_id.casefold() in message_ids:
+                continue
+        else:
+            commit = conflict.get("commit") or {}
+            subject = conflict.get("subject") or commit.get("subject") or ""
+            if normalize_patch_subject(str(subject)) in subjects:
+                continue
+        filtered.append(conflict)
+    return dedupe_conflicts(filtered)
+
+
+def mail_conflicts_requiring_resend(
+    analysis: dict[str, Any], upstream: dict[str, Any]
+) -> list[dict[str, Any]]:
+    replay = analysis.get("replay", [])
+    direct_mail_conflicts = mail_apply_conflicts(analysis)
+    replay_mail_conflicts = [
+        item
+        for item in (
+            [
+                result["conflict"]
+                for result in replay
+                if result.get("conflict")
+                and result["conflict"].get("source") == "mail"
+                and result["conflict"].get("needs_resend")
+            ]
+            + [
+                item
+                for item in resolved_conflicts_from_replay(replay)
+                if item.get("source") == "mail" and item.get("needs_resend")
+            ]
+        )
+    ]
+    return filter_upstreamed_mail_conflicts(
+        direct_mail_conflicts + replay_mail_conflicts,
+        upstream,
+    )
 
 
 def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
@@ -2730,16 +5170,51 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
             f"Candidate: {sync['candidate']['branch']} @ {sync['candidate']['sha']}",
             ]
         )
+    upstream = run["analysis"].get("upstream")
+    if upstream:
+        cycle = upstream["cycle"]
+        counts = upstream["counts"]
+        reviewed = upstream.get("reviewed", {})
+        lines.extend(
+            [
+                "",
+                f"Release cycle: {cycle['rc1_tag']} ({cycle['release']})",
+                f"- mainline {cycle['release']}: {counts['mainline']}",
+                f"- linux-next, likely {cycle['likely_next']}: {counts['in_next']}",
+                f"- carried by agent: {counts['carried']}",
+                f"- already in older releases: {counts['historical']}",
+                "- review tags: "
+                + ", ".join(
+                    f"{name}={reviewed.get(name, 0)}" for name in REVIEW_TRAILERS
+                ),
+            ]
+        )
     replay_results = run["analysis"].get("replay", [])
     if replay_results:
         applied_count = sum(len(result["applied"]) for result in replay_results)
         upstreamed_count = sum(len(result["upstreamed"]) for result in replay_results)
         dropped_count = sum(len(result.get("dropped", [])) for result in replay_results)
-        replaced_count = sum(
-            len(replacement["old_commits"])
+        revisions_by_id = {
+            item.get("id"): item
+            for item in run["analysis"].get("revision_upgrades", [])
+        }
+        completed_replacements = [
+            replacement
             for result in replay_results
             for replacement in result.get("replaced", [])
             if replacement["status"] == "complete"
+        ]
+        upgraded_count = sum(
+            len(replacement["old_commits"])
+            for replacement in completed_replacements
+            if revisions_by_id.get(replacement.get("upgrade_id"), {}).get("status")
+            == "upgrade"
+        )
+        mail_replay_count = sum(
+            len(replacement["old_commits"])
+            for replacement in completed_replacements
+            if revisions_by_id.get(replacement.get("upgrade_id"), {}).get("status")
+            == "mail"
         )
         replacement_patch_count = sum(
             len(replacement["applied"])
@@ -2788,8 +5263,9 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
         lines.extend(
             [
                 f"- retained: {applied_count}",
-                f"- replaced by newer mail revision: {replaced_count}",
-                f"- already in linux-next: {upstreamed_count}",
+                f"- replayed from mailing list: {mail_replay_count}",
+                f"- replaced by newer mail revision: {upgraded_count}",
+                f"- already upstream: {upstreamed_count}",
                 f"- dropped by state policy: {dropped_count}",
                 f"- new mail series: {new_series_count} ({new_patch_count} patches)",
             ]
@@ -2797,51 +5273,77 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
         completed_upgrades = [
             item
             for item in run["analysis"].get("revision_upgrades", [])
-            if item.get("id") in replaced_upgrade_ids
+            if item.get("id") in replaced_upgrade_ids and item.get("status") == "upgrade"
         ]
         if completed_upgrades:
             lines.append("Replaced series:")
             for item in completed_upgrades:
+                patch_count = len(
+                    item.get("selected_indices", item.get("old_commits", []))
+                )
                 lines.append(
                     f"- {item.get('title', 'tracked series')}: "
                     f"v{item['old_version']} -> v{item['new_version']} "
-                    f"({len(item['old_commits'])} patches)"
+                    f"({patch_count} patches)"
                 )
-        resolved_conflicts = [
-            conflict
-            for result in replay_results
-            for conflict in result.get("resolved_conflicts", [])
-        ]
-        resolved_conflicts.extend(
-            conflict
-            for result in replay_results
-            for replacement in result.get("replaced", [])
-            for conflict in replacement.get("resolved_conflicts", [])
+        resolved_conflicts = resolved_conflicts_from_replay(replay_results)
+        mail_conflicts = mail_conflicts_requiring_resend(
+            run["analysis"],
+            run["analysis"].get("upstream", {}),
         )
-        resolved_conflicts.extend(
-            conflict
-            for result in replay_results
-            for series in result.get("new_series", [])
-            for conflict in series.get("resolved_conflicts", [])
-        )
+        if mail_conflicts:
+            lines.append(
+                f"Mail conflicts requiring resend: {len(mail_conflicts)} patches"
+            )
+            for item in mail_conflicts:
+                subject = display_patch_subject(item.get("subject", "unknown patch"))
+                files = ", ".join(item.get("files", [])) or "files not detected"
+                lines.append(f"- {subject}: {files}")
+                if item.get("message_id"):
+                    lines.append(f"  Message-ID: {item['message_id']}")
         if resolved_conflicts:
             lines.append(f"Auto-resolved conflicts: {len(resolved_conflicts)} patches")
             for item in resolved_conflicts:
                 subject = display_patch_subject(item.get("subject", "unknown patch"))
                 files = ", ".join(item.get("files", [])) or "files not detected"
-                lines.append(f"- {subject} [{item['resolution']}]: {files}")
+                action = " (mail patch still needs resend)" if item.get("needs_resend") else ""
+                lines.append(f"- {subject} [{item['resolution']}]: {files}{action}")
         conflict = next(
             (result["conflict"] for result in replay_results if result.get("conflict")),
             None,
         )
         if conflict:
-            if conflict.get("commit"):
+            mail_conflict_keys = {conflict_identity(item) for item in mail_conflicts}
+            if (
+                conflict.get("source") == "mail"
+                and conflict.get("needs_resend")
+                and conflict_identity(conflict) in mail_conflict_keys
+            ):
+                pass
+            elif (
+                conflict.get("source") == "mail"
+                and conflict.get("needs_resend")
+            ):
                 lines.append(
-                    f"Conflict: {conflict['commit']['sha']} {conflict['commit']['subject']}"
+                    "Mail conflict requiring resend: "
+                    f"{display_patch_subject(conflict.get('subject', 'unknown patch'))}"
+                )
+                if conflict.get("message_id"):
+                    lines.append(f"- Message-ID: {conflict['message_id']}")
+            elif conflict.get("source") == "mail":
+                lines.append(
+                    "Mail integration stopped; the patch applies to clean linux-next: "
+                    f"{display_patch_subject(conflict.get('subject', 'unknown patch'))}"
+                )
+            elif conflict.get("commit"):
+                lines.append(
+                    "Internal reference conflict: "
+                    f"{conflict['commit']['sha']} {conflict['commit']['subject']}"
                 )
             else:
                 lines.append(
-                    f"Conflict: tracked revision - {conflict.get('subject', 'unknown patch')}"
+                    "Internal reference conflict: "
+                    f"{conflict.get('subject', 'unknown patch')}"
                 )
             for path in conflict["files"]:
                 lines.append(f"- {path}")
@@ -2935,6 +5437,7 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
             "Artifacts:",
             f"- inputs: {run_path / 'inputs.json'}",
             f"- analysis: {run_path / 'analysis.json'}",
+            f"- dashboard: {run_path / 'report' / 'dashboard.html'}",
             f"- proposed state: {run_path / 'state' / 'proposed-state.json'}",
         ]
     )
@@ -2956,9 +5459,180 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
         lines.append(
             f"- new mail series: {run_path / 'artifacts' / 'new-mail-series.json'}"
         )
+    if (run_path / "artifacts" / "upstream-status.json").exists():
+        lines.append(
+            f"- upstream status: {run_path / 'artifacts' / 'upstream-status.json'}"
+        )
     if (run_path / "logs" / "b4.log").exists():
         lines.append(f"- b4 log: {run_path / 'logs' / 'b4.log'}")
+    if (run_path / "logs" / "conflict-resolver.log").exists():
+        lines.append(
+            f"- conflict resolver log: {run_path / 'logs' / 'conflict-resolver.log'}"
+        )
     return "\n".join(lines) + "\n"
+
+
+def dashboard_styles() -> str:
+    return """
+body{margin:0;background:#f4f6f8;color:#17202a;font:14px Arial,sans-serif}
+header{background:#17202a;color:#fff;padding:24px 32px}header h1{margin:0 0 6px;font-size:24px}header p{margin:0;color:#c7d0d9}
+main{max-width:1320px;margin:0 auto;padding:24px 32px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:24px}
+.metric{background:#fff;border:1px solid #dce2e7;border-radius:6px;padding:16px}.metric strong{display:block;font-size:26px;margin-top:6px}.mainline strong{color:#16794b}.next strong{color:#a35b00}.carried strong{color:#2458a6}.conflict strong{color:#b42318}
+section{margin:24px 0}h2{font-size:18px;margin:0 0 12px}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #dce2e7}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #e7ebef;vertical-align:top}th{background:#eef1f4;font-size:12px;text-transform:uppercase}tr:last-child td{border-bottom:0}.status{font-weight:700}.status-mainline{color:#16794b}.status-in_next{color:#a35b00}.status-carried{color:#2458a6}.status-historical{color:#66717d}.needs-resend{color:#b42318;font-weight:700}.reviews summary{cursor:pointer;white-space:nowrap}.reviews div{margin-top:8px;line-height:1.5}.reviews strong{font-size:12px}a{color:#2458a6}code{font-size:12px}@media(max-width:700px){header,main{padding:18px}table{display:block;overflow:auto;white-space:nowrap}}
+""".strip()
+
+
+def platform_dashboard_html(run: dict[str, Any]) -> str:
+    analysis = run["analysis"]
+    upstream = analysis.get("upstream", {})
+    cycle = upstream.get("cycle", {})
+    patches = sorted(
+        dedupe_upstream_records(list(upstream.get("patches", []))),
+        key=lambda item: (str(item.get("status")), str(item.get("subject"))),
+    )
+    counts = {
+        status: sum(1 for item in patches if item.get("status") == status)
+        for status in ("mainline", "in_next", "carried", "historical")
+    }
+    reviewed = {
+        trailer: sum(
+            1
+            for item in patches
+            if item.get("status") != "historical"
+            and item.get("trailers", {}).get(trailer)
+        )
+        for trailer in REVIEW_TRAILERS
+    }
+    unresolved_conflicts = [
+        item["conflict"]
+        for item in analysis.get("replay", [])
+        if item.get("conflict")
+    ]
+    resolved_conflicts = resolved_conflicts_from_replay(analysis.get("replay", []))
+    replay_conflicts = [
+        item
+        for item in unresolved_conflicts + resolved_conflicts
+        if not item.get("needs_resend")
+    ]
+    mail_conflicts = mail_conflicts_requiring_resend(analysis, upstream)
+    mail_conflict_keys = {conflict_identity(item) for item in mail_conflicts}
+    conflicts = mail_conflicts + [
+        item
+        for item in replay_conflicts
+        if conflict_identity(item) not in mail_conflict_keys
+    ]
+    reference_conflicts = [
+        item for item in conflicts if item.get("source") == "reference"
+    ]
+    reference_failures = [
+        item for item in reference_conflicts if not item.get("resolved")
+    ]
+    reference_resolutions = [
+        item for item in reference_conflicts if item.get("resolved")
+    ]
+    if reference_failures:
+        reference_metric = (
+            "Reference failures",
+            len(reference_failures),
+            " conflict",
+        )
+    elif reference_resolutions:
+        reference_metric = (
+            "Reference resolutions",
+            len(reference_resolutions),
+            "",
+        )
+    else:
+        reference_metric = ("Reference failures", 0, "")
+    rows: list[str] = []
+    labels = {
+        "mainline": f"Mainline {cycle.get('release', '')}",
+        "in_next": f"linux-next, likely {cycle.get('likely_next', '')}",
+        "carried": "Carried by agent",
+        "historical": "Older release",
+    }
+    for patch in patches:
+        status = str(patch.get("status", "carried"))
+        trailers = patch.get("trailers", {})
+        review = ", ".join(
+            f"{name.removesuffix('-by')} {len(trailers.get(name, []))}"
+            for name in REVIEW_TRAILERS
+            if trailers.get(name)
+        ) or "-"
+        review_html = html.escape(review)
+        if review != "-":
+            details = "".join(
+                f"<div><strong>{html.escape(name)}:</strong><br>"
+                + "<br>".join(html.escape(str(value)) for value in trailers[name])
+                + "</div>"
+                for name in REVIEW_TRAILERS
+                if trailers.get(name)
+            )
+            review_html = (
+                f'<details class="reviews"><summary>{review_html}</summary>'
+                f"{details}</details>"
+            )
+        version = f"v{patch['version']}" if patch.get("version") else "-"
+        author_name = str(patch.get("author_name", "")).strip()
+        author_email = str(patch.get("author_email", "")).strip()
+        author = html.escape(author_name or author_email or "-")
+        if author_name and author_email:
+            author += f"<br><small>{html.escape(author_email)}</small>"
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(patch.get('subject', '')))}</td>"
+            f"<td>{author}</td>"
+            f"<td>{html.escape(version)}</td>"
+            f"<td class=\"status status-{html.escape(status)}\">{html.escape(labels.get(status, status))}</td>"
+            f"<td>{review_html}</td>"
+            f"<td><code>{html.escape(str(patch.get('source_sha', ''))[:12])}</code></td>"
+            "</tr>"
+        )
+    if not rows:
+        rows.append('<tr><td colspan="6">No tracked patches in this release cycle.</td></tr>')
+    conflict_rows: list[str] = []
+    for conflict in conflicts:
+        commit = conflict.get("commit", {})
+        subject = display_patch_subject(
+            str(conflict.get("subject") or commit.get("subject") or "unknown patch")
+        )
+        is_mail = conflict.get("source") == "mail"
+        source = "Mailing list" if is_mail else "Internal reference"
+        if is_mail and conflict.get("needs_resend"):
+            status = "Conflict"
+        elif is_mail and conflict.get("resolved"):
+            status = "Resolved"
+        elif is_mail:
+            status = "Integration stopped"
+        elif conflict.get("resolved"):
+            status = "Resolved"
+        else:
+            status = "Reference conflict"
+        message_id = str(conflict.get("message_id", ""))
+        files = ", ".join(str(path) for path in conflict.get("files", [])) or "-"
+        conflict_rows.append(
+            "<tr>"
+            f"<td>{html.escape(subject)}</td>"
+            f"<td>{html.escape(source)}</td>"
+            f"<td><code>{html.escape(message_id or '-')}</code></td>"
+            f"<td>{html.escape(files)}</td>"
+            f'<td class="{"needs-resend" if conflict.get("needs_resend") else ""}">{html.escape(status)}</td>'
+            "</tr>"
+        )
+    conflict_section = ""
+    if conflict_rows:
+        conflict_section = (
+            "<section><h2>Conflicts</h2><table><thead><tr><th>Patch</th>"
+            "<th>Source</th><th>Message-ID</th><th>Files</th><th>Status</th>"
+            f"</tr></thead><tbody>{''.join(conflict_rows)}</tbody></table></section>"
+        )
+    title = f"{run['platform']} kernel patch dashboard"
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title><style>{dashboard_styles()}</style></head><body>
+<header><h1>{html.escape(title)}</h1><p>{html.escape(str(cycle.get('rc1_tag', 'release cycle unavailable')))} · linux-next {html.escape(str(upstream.get('linux_next', {}).get('tag', '-')))} · {html.escape(str(run['created_at']))}</p></header>
+<main><div class="metrics"><div class="metric mainline">Mainline {html.escape(str(cycle.get('release', '')))}<strong>{counts.get('mainline', 0)}</strong></div><div class="metric next">Likely {html.escape(str(cycle.get('likely_next', '')))}<strong>{counts.get('in_next', 0)}</strong></div><div class="metric carried">Carried<strong>{counts.get('carried', 0)}</strong></div><div class="metric">Stale series<strong>{len(analysis.get('stale_series', []))}</strong></div><div class="metric conflict">Conflicts<strong>{len(mail_conflicts)}</strong></div><div class="metric{reference_metric[2]}">{reference_metric[0]}<strong>{reference_metric[1]}</strong></div></div>
+{conflict_section}
+<section><h2>Review coverage</h2><div class="metrics">{''.join(f'<div class="metric">{html.escape(name)}<strong>{reviewed.get(name, 0)}</strong></div>' for name in REVIEW_TRAILERS)}</div></section>
+<section><h2>Patches</h2><table><thead><tr><th>Patch</th><th>Author</th><th>Version</th><th>Status</th><th>Review tags</th><th>Source</th></tr></thead><tbody>{''.join(rows)}</tbody></table></section></main></body></html>"""
 
 
 def acquire_run_lock(path: Path, rid: str) -> None:
@@ -2982,7 +5656,8 @@ def command_update(
     if not platform:
         raise AgentError("missing required argument: platform=<name>")
     profile = load_profile(paths, platform)
-    checks = collect_doctor_checks(paths, profile)
+    resolver = detect_ai_tool()
+    checks = collect_doctor_checks(paths, profile, resolver)
     analysis = make_plan(profile, args, checks)
 
     stamp = run_stamp()
@@ -3016,7 +5691,16 @@ def command_update(
         try:
             acquire_run_lock(lock_path, rid)
             lock_acquired = True
-            execute_fetch_update(paths, profile, args, analysis, rid, run_path, stamp)
+            execute_fetch_update(
+                paths,
+                profile,
+                args,
+                analysis,
+                rid,
+                run_path,
+                stamp,
+                resolver=resolver,
+            )
         except AgentError as exc:
             analysis["verdict"] = "FAILED"
             analysis["error"] = str(exc)
@@ -3034,6 +5718,7 @@ def command_update(
     inputs["run_id"] = rid
 
     persist_platform_stack_state(paths, profile, analysis)
+    persist_upstream_state(paths, analysis)
 
     run_record = {
         "run_id": rid,
@@ -3078,8 +5763,16 @@ def command_update(
             run_path / "artifacts" / "new-mail-series.json",
             {"series": analysis.get("new_mail_series", [])},
         )
+    if analysis.get("upstream"):
+        atomic_write_json(
+            run_path / "artifacts" / "upstream-status.json",
+            analysis["upstream"],
+        )
     atomic_write_json(run_path / "state" / "proposed-state.json", proposed_state)
     write_text(run_path / "report" / "summary.md", summary_markdown(run_record, run_path))
+    write_text(
+        run_path / "report" / "dashboard.html", platform_dashboard_html(run_record)
+    )
 
     summary_path = run_path / "report" / "summary.md"
     if result is not None:
@@ -3089,12 +5782,14 @@ def command_update(
                 "run_id": rid,
                 "run_path": str(run_path),
                 "summary": str(summary_path),
+                "dashboard": str(run_path / "report" / "dashboard.html"),
                 "analysis": analysis,
             }
         )
     if emit:
         print(f"run_id={rid}")
         print(f"summary={summary_path}")
+        print(f"dashboard={run_path / 'report' / 'dashboard.html'}")
         print(f"verdict={analysis['verdict']}")
 
     return 0 if analysis["verdict"] in {"DRY_RUN", "SYNCED", "UPDATED"} else 1
@@ -3143,26 +5838,28 @@ def batch_platform_summary(record: dict[str, Any]) -> dict[str, Any]:
         for candidate in mailing_list.get("candidates", [])
         if candidate.get("status") in {"deferred", "failed"}
     )
-    conflict = next(
-        (
-            result.get("conflict", {}).get("subject")
-            or result.get("conflict", {}).get("commit", {}).get("subject")
-            for result in replay
-            if result.get("conflict")
-        ),
-        "",
-    )
+    upstream = analysis.get("upstream", {})
+    report_mail_conflicts = mail_conflicts_requiring_resend(analysis, upstream)
+    upstream_counts = upstream.get("counts", {})
+    cycle = upstream.get("cycle", {})
     return {
         "platform": record.get("platform", "unknown"),
         "run_id": record.get("run_id", ""),
         "summary": record.get("summary", ""),
+        "dashboard": record.get("dashboard", ""),
         "verdict": analysis.get("verdict", "FAILED"),
         "candidate_commits": candidate_commits,
         "new_series": len(new_series),
         "new_patches": sum(int(item.get("patch_count", 0)) for item in new_series),
         "pending": pending,
         "stale": len(analysis.get("stale_series", [])),
-        "conflict": str(conflict).replace("\n", " ").strip(),
+        "release": cycle.get("release", ""),
+        "likely_next": cycle.get("likely_next", ""),
+        "mainline": upstream_counts.get("mainline", 0),
+        "in_next": upstream_counts.get("in_next", 0),
+        "carried": upstream_counts.get("carried", candidate_commits),
+        "reviewed": upstream.get("reviewed", {}),
+        "mail_conflicts": len(report_mail_conflicts),
         "error": analysis.get("error", record.get("error", "")),
     }
 
@@ -3181,17 +5878,50 @@ def batch_summary_markdown(
         "Platforms:",
     ]
     for row in rows:
-        conflict = row["conflict"] or row["error"] or "-"
         lines.append(
             f"- {row['platform']}: {row['verdict']}, "
-            f"commits={row['candidate_commits']}, "
+            f"mainline={row['mainline']}, in_next={row['in_next']}, "
+            f"carried={row['carried']}, "
             f"new_mail={row['new_series']} series / {row['new_patches']} patches, "
-            f"pending={row['pending']}, stale={row['stale']}, conflict={conflict}"
+            f"pending={row['pending']}, stale={row['stale']}, "
+            f"mail_conflicts={row['mail_conflicts']}"
         )
     lines.extend(["", "Platform reports:"])
     for row in rows:
         lines.append(f"- {row['platform']}: {row['summary'] or 'not created'}")
     return "\n".join(lines) + "\n"
+
+
+def batch_dashboard_html(
+    rid: str, created_at: str, verdict: str, records: list[dict[str, Any]]
+) -> str:
+    rows = [batch_platform_summary(record) for record in records]
+    total = lambda key: sum(int(row.get(key, 0)) for row in rows)
+    table_rows: list[str] = []
+    for row in rows:
+        dashboard = row.get("dashboard", "")
+        href = (
+            f"../../{html.escape(str(row['run_id']))}/report/dashboard.html"
+            if dashboard
+            else "#"
+        )
+        table_rows.append(
+            "<tr>"
+            f"<td><a href=\"{href}\">{html.escape(str(row['platform']))}</a></td>"
+            f"<td>{html.escape(str(row['verdict']))}</td>"
+            f"<td>{row['mainline']}</td><td>{row['in_next']}</td><td>{row['carried']}</td>"
+            f"<td>{row['stale']}</td><td>{row['mail_conflicts']}</td>"
+            "</tr>"
+        )
+    release = next((row["release"] for row in rows if row.get("release")), "-")
+    likely_next = next(
+        (row["likely_next"] for row in rows if row.get("likely_next")), "-"
+    )
+    title = "Linux platform patch dashboard"
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>{dashboard_styles()}</style></head><body>
+<header><h1>{title}</h1><p>Run {html.escape(rid)} · {html.escape(created_at)} · {html.escape(verdict)}</p></header><main>
+<div class="metrics"><div class="metric mainline">Mainline {html.escape(str(release))}<strong>{total('mainline')}</strong></div><div class="metric next">Likely {html.escape(str(likely_next))}<strong>{total('in_next')}</strong></div><div class="metric carried">Carried<strong>{total('carried')}</strong></div><div class="metric">Stale series<strong>{total('stale')}</strong></div><div class="metric conflict">Mail conflicts<strong>{total('mail_conflicts')}</strong></div></div>
+<section><h2>Platforms</h2><table><thead><tr><th>Platform</th><th>Verdict</th><th>Mainline</th><th>linux-next</th><th>Carried</th><th>Stale</th><th>Mail conflicts</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table></section></main></body></html>"""
 
 
 def command_update_all(paths: Paths, args: dict[str, str]) -> int:
@@ -3229,6 +5959,11 @@ def command_update_all(paths: Paths, args: dict[str, str]) -> int:
     summary_path = run_path / "report" / "summary.md"
     created_at = now_utc()
     write_text(summary_path, batch_summary_markdown(rid, created_at, verdict, records))
+    dashboard_path = run_path / "report" / "dashboard.html"
+    write_text(
+        dashboard_path,
+        batch_dashboard_html(rid, created_at, verdict, records),
+    )
     atomic_write_json(
         run_path / "analysis.json",
         {
@@ -3241,6 +5976,7 @@ def command_update_all(paths: Paths, args: dict[str, str]) -> int:
     )
     print(f"run_id={rid}")
     print(f"summary={summary_path}")
+    print(f"dashboard={dashboard_path}")
     print(f"verdict={verdict}")
     return 0 if all(code == 0 for code in exit_codes) else 1
 
