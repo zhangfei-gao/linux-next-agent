@@ -4419,6 +4419,7 @@ def collect_doctor_checks(
 def make_plan(profile: dict[str, Any], args: dict[str, str], checks: list[Check]) -> dict[str, Any]:
     dry_run = parse_bool(args.get("dry_run"), default=False)
     sync_only = parse_bool(args.get("sync_only"), default=False)
+    build = parse_bool(args.get("build"), default=False)
     force = parse_bool(args.get("force"), default=False)
     base_override = args.get("base")
 
@@ -4456,11 +4457,13 @@ def make_plan(profile: dict[str, Any], args: dict[str, str], checks: list[Check]
         },
         {
             "name": "build",
-            "status": "skipped" if dry_run or sync_only else "not-implemented",
+            "status": "planned" if build and not dry_run and not sync_only else "skipped",
             "detail": (
                 "skipped by dry_run/sync_only"
                 if dry_run or sync_only
-                else "kernel build is outside the current fetch/update implementation"
+                else "build disabled; pass build=true to enable"
+                if not build
+                else "build candidate and automatically repair source failures"
             ),
         },
     ]
@@ -4473,6 +4476,7 @@ def make_plan(profile: dict[str, Any], args: dict[str, str], checks: list[Check]
         "mode": {
             "dry_run": dry_run,
             "sync_only": sync_only,
+            "build": build,
             "force": force,
             "base_override": base_override,
         },
@@ -4491,6 +4495,295 @@ def update_stage(analysis: dict[str, Any], name: str, status: str, detail: str) 
             stage["detail"] = detail
             return
     raise AgentError(f"unknown update stage: {name}")
+
+
+def build_log_tail(path: Path, lines: int = 160) -> str:
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def run_kernel_build(
+    worktree: Path,
+    output: Path,
+    build_config: dict[str, Any],
+    jobs: int,
+    log_path: Path,
+    configure: bool,
+) -> dict[str, Any]:
+    ensure_dir(output)
+    arch = str(build_config.get("arch", "arm64"))
+    cross_compile = str(build_config.get("cross_compile", ""))
+    common = [
+        "make",
+        "-C",
+        str(worktree),
+        f"O={output}",
+        f"ARCH={arch}",
+    ]
+    if cross_compile:
+        common.append(f"CROSS_COMPILE={cross_compile}")
+    commands: list[list[str]] = []
+    if configure:
+        commands.append([*common, str(build_config.get("config", "defconfig"))])
+    targets = [str(target) for target in build_config.get("targets", [])]
+    commands.append([*common, f"-j{jobs}", *targets])
+
+    ensure_dir(log_path.parent)
+    with log_path.open("a", encoding="utf-8") as handle:
+        for command in commands:
+            handle.write(f"$ {' '.join(command)}\n")
+            handle.flush()
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=worktree,
+                    text=True,
+                    errors="replace",
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+            except OSError as exc:
+                handle.write(f"{exc}\n")
+                return {
+                    "status": "failed",
+                    "returncode": None,
+                    "command": command,
+                    "error": str(exc),
+                    "log": str(log_path),
+                    "tail": build_log_tail(log_path),
+                }
+            if result.returncode != 0:
+                return {
+                    "status": "failed",
+                    "returncode": result.returncode,
+                    "command": command,
+                    "error": f"build command exited with status {result.returncode}",
+                    "log": str(log_path),
+                    "tail": build_log_tail(log_path),
+                }
+    return {
+        "status": "passed",
+        "returncode": 0,
+        "command": commands[-1],
+        "log": str(log_path),
+        "tail": build_log_tail(log_path),
+    }
+
+
+def repair_build_with_external(
+    worktree: Path,
+    platform: str,
+    failure: dict[str, Any],
+    resolver: dict[str, Any] | None,
+    attempt: int,
+    log_path: Path,
+) -> dict[str, Any]:
+    if not resolver:
+        return {
+            "status": "disabled",
+            "error": "codex and claude were not found in PATH",
+        }
+    prompt = f"""Repair this Linux kernel candidate build failure.
+
+Platform: {platform}
+Attempt: {attempt}
+Build log tail:
+{failure.get('tail', '')}
+
+Inspect the current candidate tree and identify the source-level cause. Modify only existing,
+tracked kernel source files required to fix this build. Preserve linux-next behavior and the
+candidate patches. Do not modify generated build output. Do not run git add, commit, reset,
+checkout, clean, rebase, cherry-pick, or am. Do not create new files. Finish after editing the
+source; the caller will rebuild and commit only after successful validation. If this is purely an
+environment or toolchain problem, make no source changes.
+"""
+    command = [
+        item.replace("{worktree}", str(worktree)).replace("{prompt}", prompt)
+        for item in resolver["command"]
+    ]
+    ensure_dir(log_path.parent)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=worktree,
+            text=True,
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=resolver["timeout_seconds"],
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"attempt {attempt}: {exc}\n")
+        return {"status": "failed", "error": str(exc), "log": str(log_path)}
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"attempt {attempt}: {resolver['provider']}\n")
+        if result.stdout:
+            handle.write(result.stdout)
+            if not result.stdout.endswith("\n"):
+                handle.write("\n")
+        if result.stderr:
+            handle.write(result.stderr)
+            if not result.stderr.endswith("\n"):
+                handle.write("\n")
+    if result.returncode != 0:
+        return {
+            "status": "failed",
+            "error": f"build resolver exited with status {result.returncode}",
+            "log": str(log_path),
+        }
+    modified = run_git(["diff", "--name-only"], cwd=worktree).stdout.splitlines()
+    untracked = run_git(
+        ["ls-files", "--others", "--exclude-standard"], cwd=worktree
+    ).stdout.splitlines()
+    if untracked:
+        root = worktree.resolve()
+        for relative in untracked:
+            path = (worktree / relative).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError:
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        return {
+            "status": "failed",
+            "error": "build resolver created untracked files: " + ", ".join(untracked),
+            "log": str(log_path),
+        }
+    if not modified:
+        return {
+            "status": "no-change",
+            "error": "build resolver made no source changes",
+            "log": str(log_path),
+        }
+    try:
+        run_git(["diff", "--check"], cwd=worktree)
+    except AgentError as exc:
+        return {"status": "failed", "error": str(exc), "log": str(log_path)}
+    return {
+        "status": "changed",
+        "provider": resolver["provider"],
+        "files": modified,
+        "log": str(log_path),
+    }
+
+
+def build_candidate(
+    cache: Path,
+    worktree: Path,
+    run_path: Path,
+    profile: dict[str, Any],
+    args: dict[str, str],
+    candidate_branch: str,
+    base_sha: str,
+    resolver: dict[str, Any] | None,
+    git_log_path: Path,
+) -> dict[str, Any]:
+    build_config = dict(profile.get("build", {}))
+    jobs = int(args.get("jobs", os.cpu_count() or 1))
+    if jobs < 1 or jobs > 512:
+        raise AgentError(f"invalid build jobs: {jobs}")
+    max_repairs = int(args.get("build_repair_attempts", "2"))
+    if max_repairs < 0 or max_repairs > 5:
+        raise AgentError(f"invalid build_repair_attempts: {max_repairs}")
+    build_log = run_path / "logs" / "build.log"
+    resolver_log = run_path / "logs" / "build-resolver.log"
+    original_head = run_git(["rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+    original_untracked = set(
+        run_git(
+            ["ls-files", "--others", "--exclude-standard"], cwd=worktree
+        ).stdout.splitlines()
+    )
+    result = run_kernel_build(
+        worktree,
+        run_path / "build",
+        build_config,
+        jobs,
+        build_log,
+        configure=True,
+    )
+    repairs: list[dict[str, Any]] = []
+    for attempt in range(1, max_repairs + 1):
+        if result["status"] == "passed":
+            break
+        repair = repair_build_with_external(
+            worktree,
+            str(profile["platform"]),
+            result,
+            resolver,
+            attempt,
+            resolver_log,
+        )
+        repairs.append(repair)
+        if repair["status"] != "changed":
+            break
+        result = run_kernel_build(
+            worktree,
+            run_path / "build",
+            build_config,
+            jobs,
+            build_log,
+            configure=False,
+        )
+
+    result["jobs"] = jobs
+    result["repairs"] = repairs
+    result["output"] = str(run_path / "build")
+    if result["status"] == "passed":
+        modified = run_git(["diff", "--name-only"], cwd=worktree).stdout.splitlines()
+        if modified:
+            run_git(["add", "--", *modified], cwd=worktree, log_path=git_log_path)
+            run_git(
+                [
+                    "-c",
+                    "user.name=linux-next-agent",
+                    "-c",
+                    "user.email=linux-next-agent@localhost",
+                    "commit",
+                    "-m",
+                    f"FIXUP: build: repair {profile['platform']} candidate",
+                ],
+                cwd=worktree,
+                log_path=git_log_path,
+            )
+            result["fixup_commit"] = run_git(
+                ["rev-parse", "HEAD"], cwd=worktree, log_path=git_log_path
+            ).stdout.strip()
+            result["fixup_files"] = modified
+            finalize_candidate_repository(
+                cache,
+                worktree,
+                candidate_branch,
+                base_sha,
+                log_path=git_log_path,
+            )
+        return result
+
+    run_git(["reset", "--hard", original_head], cwd=worktree, log_path=git_log_path)
+    root = worktree.resolve()
+    current_untracked = set(
+        run_git(
+            ["ls-files", "--others", "--exclude-standard"], cwd=worktree
+        ).stdout.splitlines()
+    )
+    for relative in sorted(current_untracked - original_untracked, reverse=True):
+        path = (worktree / relative).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    return result
 
 
 def execute_fetch_update(
@@ -5013,6 +5306,36 @@ def execute_fetch_update(
         f"dropped {dropped_count} by state policy",
     )
     analysis["verdict"] = "UPDATED" if stacks or new_patch_count else "SYNCED"
+    if parse_bool(args.get("build"), default=False):
+        build = build_candidate(
+            cache,
+            run_path / "kernel",
+            run_path,
+            profile,
+            args,
+            candidate["branch"],
+            base["sha"],
+            resolver,
+            log_path,
+        )
+        analysis["build"] = build
+        if build["status"] == "passed":
+            fixup = build.get("fixup_commit")
+            detail = "kernel build passed"
+            if fixup:
+                detail += f" after AI repair {str(fixup)[:12]}"
+                analysis["sync"]["candidate"]["sha"] = str(fixup)
+            update_stage(analysis, "build", "complete", detail)
+        else:
+            update_stage(
+                analysis,
+                "build",
+                "failed",
+                build.get("error", "kernel build failed"),
+            )
+            analysis["verdict"] = "BUILD_FAILED"
+    else:
+        update_stage(analysis, "build", "skipped", "build disabled")
     return analysis["sync"]
 
 
@@ -5170,6 +5493,21 @@ def summary_markdown(run: dict[str, Any], run_path: Path) -> str:
             f"Candidate: {sync['candidate']['branch']} @ {sync['candidate']['sha']}",
             ]
         )
+    build = run["analysis"].get("build")
+    if build:
+        lines.extend(
+            [
+                "",
+                f"Build: {str(build.get('status', 'unknown')).upper()}",
+                f"- log: {build.get('log', '-')}",
+                f"- output: {build.get('output', '-')}",
+                f"- AI repair attempts: {len(build.get('repairs', []))}",
+            ]
+        )
+        if build.get("fixup_commit"):
+            lines.append(f"- fixup commit: {build['fixup_commit']}")
+        if build.get("status") != "passed" and build.get("error"):
+            lines.append(f"- error: {build['error']}")
     upstream = run["analysis"].get("upstream")
     if upstream:
         cycle = upstream["cycle"]
@@ -5486,6 +5824,7 @@ def platform_dashboard_html(run: dict[str, Any]) -> str:
     analysis = run["analysis"]
     upstream = analysis.get("upstream", {})
     cycle = upstream.get("cycle", {})
+    build = analysis.get("build", {})
     patches = sorted(
         dedupe_upstream_records(list(upstream.get("patches", []))),
         key=lambda item: (str(item.get("status")), str(item.get("subject"))),
@@ -5629,7 +5968,7 @@ def platform_dashboard_html(run: dict[str, Any]) -> str:
     title = f"{run['platform']} kernel patch dashboard"
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title><style>{dashboard_styles()}</style></head><body>
 <header><h1>{html.escape(title)}</h1><p>{html.escape(str(cycle.get('rc1_tag', 'release cycle unavailable')))} · linux-next {html.escape(str(upstream.get('linux_next', {}).get('tag', '-')))} · {html.escape(str(run['created_at']))}</p></header>
-<main><div class="metrics"><div class="metric mainline">Mainline {html.escape(str(cycle.get('release', '')))}<strong>{counts.get('mainline', 0)}</strong></div><div class="metric next">Likely {html.escape(str(cycle.get('likely_next', '')))}<strong>{counts.get('in_next', 0)}</strong></div><div class="metric carried">Carried<strong>{counts.get('carried', 0)}</strong></div><div class="metric">Stale series<strong>{len(analysis.get('stale_series', []))}</strong></div><div class="metric conflict">Conflicts<strong>{len(mail_conflicts)}</strong></div><div class="metric{reference_metric[2]}">{reference_metric[0]}<strong>{reference_metric[1]}</strong></div></div>
+<main><div class="metrics"><div class="metric mainline">Mainline {html.escape(str(cycle.get('release', '')))}<strong>{counts.get('mainline', 0)}</strong></div><div class="metric next">Likely {html.escape(str(cycle.get('likely_next', '')))}<strong>{counts.get('in_next', 0)}</strong></div><div class="metric carried">Carried<strong>{counts.get('carried', 0)}</strong></div><div class="metric">Build<strong>{html.escape(str(build.get('status', 'not run')).upper())}</strong></div><div class="metric">Stale series<strong>{len(analysis.get('stale_series', []))}</strong></div><div class="metric conflict">Conflicts<strong>{len(mail_conflicts)}</strong></div><div class="metric{reference_metric[2]}">{reference_metric[0]}<strong>{reference_metric[1]}</strong></div></div>
 {conflict_section}
 <section><h2>Review coverage</h2><div class="metrics">{''.join(f'<div class="metric">{html.escape(name)}<strong>{reviewed.get(name, 0)}</strong></div>' for name in REVIEW_TRAILERS)}</div></section>
 <section><h2>Patches</h2><table><thead><tr><th>Patch</th><th>Author</th><th>Version</th><th>Status</th><th>Review tags</th><th>Source</th></tr></thead><tbody>{''.join(rows)}</tbody></table></section></main></body></html>"""
@@ -5790,6 +6129,10 @@ def command_update(
         print(f"run_id={rid}")
         print(f"summary={summary_path}")
         print(f"dashboard={run_path / 'report' / 'dashboard.html'}")
+        print(
+            "build="
+            + str(analysis.get("build", {}).get("status", "not-run")).upper()
+        )
         print(f"verdict={analysis['verdict']}")
 
     return 0 if analysis["verdict"] in {"DRY_RUN", "SYNCED", "UPDATED"} else 1
@@ -5859,6 +6202,7 @@ def batch_platform_summary(record: dict[str, Any]) -> dict[str, Any]:
         "in_next": upstream_counts.get("in_next", 0),
         "carried": upstream_counts.get("carried", candidate_commits),
         "reviewed": upstream.get("reviewed", {}),
+        "build": analysis.get("build", {}).get("status", "not run"),
         "mail_conflicts": len(report_mail_conflicts),
         "error": analysis.get("error", record.get("error", "")),
     }
@@ -5884,7 +6228,7 @@ def batch_summary_markdown(
             f"carried={row['carried']}, "
             f"new_mail={row['new_series']} series / {row['new_patches']} patches, "
             f"pending={row['pending']}, stale={row['stale']}, "
-            f"mail_conflicts={row['mail_conflicts']}"
+            f"mail_conflicts={row['mail_conflicts']}, build={row['build']}"
         )
     lines.extend(["", "Platform reports:"])
     for row in rows:
@@ -5909,6 +6253,7 @@ def batch_dashboard_html(
             "<tr>"
             f"<td><a href=\"{href}\">{html.escape(str(row['platform']))}</a></td>"
             f"<td>{html.escape(str(row['verdict']))}</td>"
+            f"<td>{html.escape(str(row['build']).upper())}</td>"
             f"<td>{row['mainline']}</td><td>{row['in_next']}</td><td>{row['carried']}</td>"
             f"<td>{row['stale']}</td><td>{row['mail_conflicts']}</td>"
             "</tr>"
@@ -5921,7 +6266,7 @@ def batch_dashboard_html(
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><style>{dashboard_styles()}</style></head><body>
 <header><h1>{title}</h1><p>Run {html.escape(rid)} · {html.escape(created_at)} · {html.escape(verdict)}</p></header><main>
 <div class="metrics"><div class="metric mainline">Mainline {html.escape(str(release))}<strong>{total('mainline')}</strong></div><div class="metric next">Likely {html.escape(str(likely_next))}<strong>{total('in_next')}</strong></div><div class="metric carried">Carried<strong>{total('carried')}</strong></div><div class="metric">Stale series<strong>{total('stale')}</strong></div><div class="metric conflict">Mail conflicts<strong>{total('mail_conflicts')}</strong></div></div>
-<section><h2>Platforms</h2><table><thead><tr><th>Platform</th><th>Verdict</th><th>Mainline</th><th>linux-next</th><th>Carried</th><th>Stale</th><th>Mail conflicts</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table></section></main></body></html>"""
+<section><h2>Platforms</h2><table><thead><tr><th>Platform</th><th>Verdict</th><th>Build</th><th>Mainline</th><th>linux-next</th><th>Carried</th><th>Stale</th><th>Mail conflicts</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table></section></main></body></html>"""
 
 
 def command_update_all(paths: Paths, args: dict[str, str]) -> int:
@@ -5942,10 +6287,20 @@ def command_update_all(paths: Paths, args: dict[str, str]) -> int:
             record["error"] = str(exc)
             record["analysis"] = {"verdict": "FAILED", "error": str(exc)}
         records.append(record)
+        platform_analysis = record.get("analysis", {})
+        platform_verdict = str(platform_analysis.get("verdict", "FAILED"))
+        build_status = str(
+            platform_analysis.get("build", {}).get("status", "not-run")
+        ).upper()
+        print(
+            f"finished={platform} verdict={platform_verdict} build={build_status}"
+        )
 
     verdicts = [record.get("analysis", {}).get("verdict", "FAILED") for record in records]
     if "FAILED" in verdicts:
         verdict = "FAILED"
+    elif "BUILD_FAILED" in verdicts:
+        verdict = "BUILD_FAILED"
     elif "CONFLICT" in verdicts:
         verdict = "CONFLICT"
     elif "UPDATED" in verdicts:
@@ -5982,15 +6337,52 @@ def command_update_all(paths: Paths, args: dict[str, str]) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Linux Next Agent")
-    parser.add_argument("command", choices=["update"])
-    parser.add_argument("params", nargs="*", help="key=value parameters")
+    platforms = ", ".join(
+        path.stem
+        for path in sorted((repo_root() / "profiles").glob("*.json"))
+        if not path.name.endswith(".example.json")
+    )
+    parser = argparse.ArgumentParser(
+        description="Update linux-next platform patch stacks and optionally build them.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""examples:
+  %(prog)s help
+  %(prog)s --help
+  %(prog)s update platform=all
+  %(prog)s update platform=all build=true
+  %(prog)s update platform=nord build=true jobs=192
+
+parameters:
+  platform=<name|all>       platform profile to update (required)
+  build=<true|false>        build the generated candidate (default: false)
+  jobs=<1..512>             parallel build jobs (default: CPU count)
+  build_repair_attempts=<n> AI build repair attempts (default: 2)
+  dry_run=<true|false>      inspect configuration without updating
+  base=<next-tag>           override the selected linux-next tag
+
+available platforms:
+  all, {platforms}
+
+build configuration:
+  arch, cross_compile, config, and targets are read from
+  profiles/<platform>.json
+""",
+    )
+    parser.add_argument(
+        "command",
+        choices=["update", "help"],
+        help="update candidates or show this help",
+    )
+    parser.add_argument("params", nargs="*", help="options in key=value form")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(argv)
+    if ns.command == "help":
+        parser.print_help()
+        return 0
     paths = build_paths(repo_root())
     try:
         args = parse_key_values(ns.params)

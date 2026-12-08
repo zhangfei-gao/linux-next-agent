@@ -20,8 +20,8 @@ then create a candidate worktree:
 replacement, new high-confidence platform series application, and reference
 stack replay. Each platform keeps its own worktree and summary; `platform=all`
 also writes a combined summary. New series work without a reference branch.
-`CONFLICT` preserves the stopped `git am` or cherry-pick. Kernel build
-validation is not implemented yet.
+`CONFLICT` preserves the stopped `git am` or cherry-pick. Pass `build=true` to
+build the candidate and automatically repair source-level failures.
 
 For unresolved integration conflicts, the tool checks `PATH` for Codex and then
 Claude. Authentication and quota are managed by the selected CLI.

@@ -1,9 +1,11 @@
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -34,11 +36,19 @@ class LinuxNextAgentTests(unittest.TestCase):
         with self.assertRaises(lna.AgentError):
             lna.parse_bool("maybe")
 
-    def test_cli_exposes_only_update(self):
+    def test_cli_exposes_update_and_help(self):
         parser = lna.build_parser()
         self.assertEqual(parser.parse_args(["update", "platform=nord"]).command, "update")
+        self.assertEqual(parser.parse_args(["help"]).command, "help")
         command = next(action for action in parser._actions if action.dest == "command")
-        self.assertEqual(command.choices, ["update"])
+        self.assertEqual(command.choices, ["update", "help"])
+        help_text = parser.format_help()
+        self.assertIn("examples:", help_text)
+        self.assertIn(" --help", help_text)
+        self.assertIn("update platform=all build=true", help_text)
+        self.assertIn("build_repair_attempts=<n>", help_text)
+        self.assertIn("all, hamoa, kaanapali, komali, maili, nord, purwa, talos", help_text)
+        self.assertIn("profiles/<platform>.json", help_text)
 
     def test_paths_and_urls_ignore_environment_overrides(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -85,6 +95,44 @@ class LinuxNextAgentTests(unittest.TestCase):
             set(lna.configured_platforms(paths)),
             {"kaanapali", "maili", "nord", "talos", "purwa", "hamoa", "komali"},
         )
+
+    def test_update_all_prints_each_platform_build_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = lna.Paths(
+                root=root,
+                profiles=root / "profiles",
+                state=root / "state",
+                workspace=root / "workspace",
+                cache=root / "cache",
+            )
+
+            def update(_paths, args, *, emit, result):
+                status = "passed" if args["platform"] == "komali" else "failed"
+                verdict = "SYNCED" if status == "passed" else "BUILD_FAILED"
+                result.update(
+                    {
+                        "platform": args["platform"],
+                        "run_id": f"run_{args['platform']}",
+                        "summary": f"/{args['platform']}/summary.md",
+                        "dashboard": f"/{args['platform']}/dashboard.html",
+                        "analysis": {"verdict": verdict, "build": {"status": status}},
+                    }
+                )
+                return 0 if status == "passed" else 1
+
+            output = io.StringIO()
+            with mock.patch.object(
+                lna, "configured_platforms", return_value=["komali", "nord"]
+            ), mock.patch.object(lna, "command_update", side_effect=update), redirect_stdout(output):
+                returncode = lna.command_update_all(paths, {"platform": "all", "build": "true"})
+
+        self.assertEqual(returncode, 1)
+        self.assertIn("finished=komali verdict=SYNCED build=PASSED", output.getvalue())
+        self.assertIn(
+            "finished=nord verdict=BUILD_FAILED build=FAILED", output.getvalue()
+        )
+        self.assertIn("verdict=BUILD_FAILED", output.getvalue())
 
     def test_batch_summary_reports_patch_pending_and_conflict_counts(self):
         records = [{
@@ -2646,6 +2694,127 @@ Link: https://lore.kernel.org/r/20261211-coresight-v7-3-series@example.com
         plan = lna.make_plan(profile, {"dry_run": "true"}, checks)
         self.assertEqual(plan["verdict"], "DRY_RUN")
         self.assertEqual(plan["blocking_checks"][0]["name"], "remote:reference")
+
+    def test_make_plan_enables_opt_in_build(self):
+        profile = {"platform": "komali", "base": {}, "reference": {}}
+
+        plan = lna.make_plan(profile, {"build": "true"}, [])
+
+        build_stage = next(item for item in plan["stages"] if item["name"] == "build")
+        self.assertTrue(plan["mode"]["build"])
+        self.assertEqual(build_stage["status"], "planned")
+
+    def test_run_kernel_build_uses_profile_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            lna.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+        ) as run:
+            root = Path(tmp)
+            result = lna.run_kernel_build(
+                root / "kernel",
+                root / "build",
+                {
+                    "arch": "arm64",
+                    "cross_compile": "aarch64-linux-gnu-",
+                    "config": "defconfig",
+                    "targets": ["Image.gz", "dtbs"],
+                },
+                192,
+                root / "build.log",
+                configure=True,
+            )
+
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("ARCH=arm64", run.call_args_list[0].args[0])
+        self.assertIn("CROSS_COMPILE=aarch64-linux-gnu-", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args_list[0].args[0][-1], "defconfig")
+        self.assertIn("-j192", run.call_args_list[1].args[0])
+        self.assertEqual(run.call_args_list[1].args[0][-2:], ["Image.gz", "dtbs"])
+
+    def test_build_candidate_commits_only_successful_ai_repair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "kernel"
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+            self.git(repo, "config", "user.name", "Test User")
+            self.git(repo, "config", "user.email", "test@example.com")
+            source = repo / "driver.c"
+            source.write_text("broken\n", encoding="utf-8")
+            self.git(repo, "add", "driver.c")
+            self.git(repo, "commit", "-m", "candidate")
+            base = self.git(repo, "rev-parse", "HEAD")
+
+            def repair(*args, **kwargs):
+                source.write_text("fixed\n", encoding="utf-8")
+                return {"status": "changed", "provider": "codex", "files": ["driver.c"]}
+
+            builds = [
+                {"status": "failed", "error": "compile failed", "tail": "error"},
+                {"status": "passed", "tail": "ok"},
+            ]
+            with mock.patch.object(lna, "run_kernel_build", side_effect=builds), mock.patch.object(
+                lna, "repair_build_with_external", side_effect=repair
+            ), mock.patch.object(lna, "finalize_candidate_repository"):
+                result = lna.build_candidate(
+                    root / "cache.git",
+                    repo,
+                    root / "run",
+                    {"platform": "komali", "build": {}},
+                    {},
+                    "candidate",
+                    base,
+                    {"provider": "codex", "command": [], "timeout_seconds": 1},
+                    root / "git.log",
+                )
+
+            self.assertEqual(result["status"], "passed")
+            self.assertTrue(result.get("fixup_commit"))
+            self.assertEqual(
+                self.git(repo, "log", "-1", "--format=%s"),
+                "FIXUP: build: repair komali candidate",
+            )
+            self.assertEqual(source.read_text(encoding="utf-8"), "fixed\n")
+
+    def test_build_candidate_discards_failed_ai_repair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "kernel"
+            repo.mkdir()
+            self.git(repo, "init", "-b", "main")
+            self.git(repo, "config", "user.name", "Test User")
+            self.git(repo, "config", "user.email", "test@example.com")
+            source = repo / "driver.c"
+            source.write_text("original\n", encoding="utf-8")
+            self.git(repo, "add", "driver.c")
+            self.git(repo, "commit", "-m", "candidate")
+            base = self.git(repo, "rev-parse", "HEAD")
+
+            def failed_repair(*args, **kwargs):
+                source.write_text("unverified\n", encoding="utf-8")
+                (repo / "notes.txt").write_text("temporary\n", encoding="utf-8")
+                return {"status": "failed", "error": "resolver failed"}
+
+            failure = {"status": "failed", "error": "compile failed", "tail": "error"}
+            with mock.patch.object(lna, "run_kernel_build", return_value=failure), mock.patch.object(
+                lna, "repair_build_with_external", side_effect=failed_repair
+            ):
+                result = lna.build_candidate(
+                    root / "cache.git",
+                    repo,
+                    root / "run",
+                    {"platform": "komali", "build": {}},
+                    {},
+                    "candidate",
+                    base,
+                    {"provider": "codex", "command": [], "timeout_seconds": 1},
+                    root / "git.log",
+                )
+
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(source.read_text(encoding="utf-8"), "original\n")
+            self.assertFalse((repo / "notes.txt").exists())
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), base)
 
     def test_select_reference_branches_supports_explicit_and_patterns(self):
         selected = lna.select_reference_branches(
