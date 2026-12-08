@@ -29,6 +29,6 @@ non-zero, read the generated summary when present and explain the failure.
 skipped by stable patch-id, and the remaining reference commits were replayed
 into the candidate worktree. `platform=all` updates every configured platform
 and writes a combined summary. `CONFLICT` preserves the stopped operation for
-inspection. The kernel is not built. For unresolved integration conflicts, the
-tool checks `PATH` for Codex and then Claude. Authentication and quota are
-managed by the selected CLI.
+inspection. `build=true` builds the candidate and uses the detected Codex or
+Claude CLI to repair source-level failures; a fix is committed only after the
+rebuild passes. Authentication and quota are managed by the selected CLI.

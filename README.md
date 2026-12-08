@@ -14,13 +14,13 @@ Required for the current script release:
 - several GB of writable space for `cache/`, `state/`, and `workspace/`
 - Git credentials when a configured reference repository is private
 
-`make` and an AArch64 cross compiler are optional because `update` does not
-currently build the kernel.
+`make` and the compiler configured in the platform profile are required only
+when `build=true` is used.
 
 The tool automatically checks `PATH` for `codex`, then `claude`. The first
-available CLI is used only for unresolved Git integration conflicts. Login and
-AI quota are managed by that CLI; the agent does not store API keys. If neither
-is installed, the conflict is preserved for manual resolution.
+available CLI is used for unresolved Git integration conflicts and failed
+build repair. Login and AI quota are managed by that CLI; the agent does not
+store API keys. If neither is installed, failures are preserved for inspection.
 
 ## Usage
 
@@ -39,6 +39,12 @@ Run one command from the repository root:
 ```
 
 `platform=all` updates every configured platform and writes one combined summary.
+
+Build a candidate and automatically repair source-level build failures:
+
+```bash
+./scripts/linux_next_agent.py update platform=all build=true
+```
 
 `update` checks the environment, fetches the configured sources, rebuilds the
 candidate stack, and prints the `run_id`, summary path, dashboard path, and
@@ -95,10 +101,12 @@ workspace/<run_id>/report/dashboard.html  release and patch dashboard
 workspace/<run_id>/report/summary.md      result summary
 workspace/<run_id>/artifacts/             detailed decisions
 workspace/<run_id>/logs/                  Git and b4 logs
+workspace/<run_id>/build/                 out-of-tree kernel build
 cache/                                    reusable Git, mail, and conflict data
 state/                                    mail progress and candidate stack state
 ```
 
 The `platform=all` dashboard links directly to each platform dashboard.
 
-The tool does not push remote branches or build the kernel.
+The tool does not push remote branches. Kernel builds are opt-in with
+`build=true`.
